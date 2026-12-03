@@ -20,11 +20,12 @@ type Props = {
   onOpen: (item: LessonItem) => void;
   onExit: () => void;
   onStartCurrent: () => void;
+  onRedoQuiz: () => void;
 };
 
 export function CourseLearningPanel({
   visible, scan, status, courseId, active, exiting, error, loginPending, loginError, onOpenLogin,
-  onCourse, onScan, onCancelScan, onOpen, onExit, onStartCurrent,
+  onCourse, onScan, onCancelScan, onOpen, onExit, onStartCurrent, onRedoQuiz,
 }: Props) {
   const id = useId();
   const panelRef = useRef<HTMLElement>(null);
@@ -93,6 +94,7 @@ export function CourseLearningPanel({
         </div>
         <div className="learning-scan-actions">
           <button type="button" disabled={active || exiting || scanning} onClick={onStartCurrent}>开始刷当前页面</button>
+          <button type="button" disabled={active || exiting || scanning} onClick={onRedoQuiz}>重做当前测验并开始</button>
           {needsLogin ? <button type="button" onClick={onOpenLogin}>打开优学院登录页</button> : scanning ? <>
             <span role="status">{scanLabel}</span>
             <button type="button" disabled={scan.stopping} onClick={onCancelScan}>取消扫描</button>

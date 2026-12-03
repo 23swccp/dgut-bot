@@ -1217,19 +1217,19 @@ class SignBackend:
             if self._course_reservation == task_id:
                 self._course_reservation = None
 
-    def start_course_helper(self, *, rate=None, quiz_mode=None, agent_provider=None, ai_provider=None, task_id=None, current_page=False) -> bool:
+    def start_course_helper(self, *, rate=None, quiz_mode=None, agent_provider=None, ai_provider=None, task_id=None, current_page=False, redo_quiz=False) -> bool:
         with self._course_operation_lock:
             with self._course_reservation_lock:
                 if self._course_reservation and self._course_reservation != task_id:
                     return False
                 self._course_starting = True
             try:
-                return self._start_course_helper(rate=rate, quiz_mode=quiz_mode, agent_provider=agent_provider, ai_provider=ai_provider, current_page=current_page)
+                return self._start_course_helper(rate=rate, quiz_mode=quiz_mode, agent_provider=agent_provider, ai_provider=ai_provider, current_page=current_page, redo_quiz=redo_quiz)
             finally:
                 with self._course_reservation_lock:
                     self._course_starting = False
 
-    def _start_course_helper(self, *, rate=None, quiz_mode=None, agent_provider=None, ai_provider=None, current_page=False) -> bool:
+    def _start_course_helper(self, *, rate=None, quiz_mode=None, agent_provider=None, ai_provider=None, current_page=False, redo_quiz=False) -> bool:
         """启动课件学习辅助；需用户先在调试浏览器打开课件学习页。"""
         from dgutbot.course.yxy_course import CourseConfig
         config = CourseConfig(
@@ -1249,7 +1249,7 @@ class SignBackend:
             return False
         controller._agent_answer_provider = agent_provider
         controller._ai_answer_provider = ai_provider
-        return controller.start(config, current_page=True) if current_page else controller.start(config)
+        return controller.start(config, current_page=True, redo_quiz=True) if redo_quiz else controller.start(config, current_page=True) if current_page else controller.start(config)
 
     def stop_course_helper(self) -> None:
         """停止课程页控制器，不关闭用户的浏览器标签页。"""

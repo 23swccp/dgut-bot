@@ -855,6 +855,24 @@ class CourseControllerLifecycleTests(unittest.TestCase):
             self.assertFalse(controller.start(CourseConfig(document_scroll_enabled=False), current_page=True))
         navigate.assert_not_called()
 
+    def test_redo_quiz_clicks_once_and_verifies_new_attempt(self):
+        controller = CourseController(lambda _text, _kind: None)
+        with (
+            patch.object(controller, "eval_js", side_effect=[{"x": 30, "y": 40}, True]),
+            patch.object(controller.action_executor, "execute_click", return_value=True) as click,
+        ):
+            self.assertTrue(controller._redo_current_quiz())
+        click.assert_called_once_with(30, 40)
+
+    def test_redo_quiz_fails_without_unique_button(self):
+        controller = CourseController(lambda _text, _kind: None)
+        with (
+            patch.object(controller, "eval_js", return_value=None),
+            patch.object(controller.action_executor, "execute_click") as click,
+        ):
+            self.assertFalse(controller._redo_current_quiz())
+        click.assert_not_called()
+
     def test_stop_prevents_late_events_from_triggering_actions(self):
         controller = CourseController(lambda _text, _kind: None)
         controller._running = True

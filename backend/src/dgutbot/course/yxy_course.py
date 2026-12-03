@@ -3017,7 +3017,36 @@ class CourseController:
             return False
         return True
 
-    def start(self, config: CourseConfig, *, current_page: bool = False) -> bool:
+    def _redo_current_quiz(self) -> bool:
+        selector = ".question-view .question-operation-area button.btn-redo[data-bind*='redoQuiz']"
+        target = self.eval_js("""(function() {
+            const buttons = document.querySelectorAll("%s");
+            if (buttons.length !== 1 || buttons[0].disabled) return null;
+            buttons[0].scrollIntoView({block: 'center', behavior: 'instant'});
+            const rect = buttons[0].getBoundingClientRect();
+            const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+            const hit = document.elementFromPoint(x, y);
+            return rect.width && rect.height && hit && (hit === buttons[0] || buttons[0].contains(hit)) ? {x, y} : null;
+        })()""" % selector)
+        if not target or not self.action_executor.execute_click(target["x"], target["y"]):
+            self.emit("[刷课] 未能点击整卷重做按钮，请确认当前测验允许重做。", "warn")
+            return False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = self.eval_js("""(function() {
+                const view = document.querySelector('.question-view');
+                return Boolean(view && !document.querySelector("%s") &&
+                    (view.querySelector('.limit-time-mask') || view.querySelector('.question-wrapper:not(.finished)')));
+            })()""" % selector)
+            if state is True:
+                self.emit("[刷课] 已进入测验重做。", "info")
+                return True
+            if self._stop_event.wait(0.25):
+                break
+        self.emit("[刷课] 未确认测验进入重做状态，请检查页面。", "warn")
+        return False
+
+    def start(self, config: CourseConfig, *, current_page: bool = False, redo_quiz: bool = False) -> bool:
         with self._lifecycle_lock:
             if self._running:
                 self.emit("[刷课] 控制器已在运行，无需重复启动。", "warn")
@@ -3089,6 +3118,17 @@ class CourseController:
                 self.stop()
                 return False
             bootstrap_state = start_state
+            if redo_quiz and not self._redo_current_quiz():
+                self.state_machine.fail()
+                self.stop()
+                return False
+            if redo_quiz:
+                bootstrap_state = self._read_bootstrap_state()
+                if not bootstrap_state or not bootstrap_state.get("page"):
+                    self.state_machine.fail()
+                    self.emit("[刷课] 重做后无法读取课件页面，请检查页面。", "warn")
+                    self.stop()
+                    return False
             course_name = str((bootstrap_state or {}).get("courseName") or "当前课程")
             self._emit_event(
                 "SESSION_STARTED", "success", "session",
