@@ -1657,18 +1657,19 @@ class CourseController:
             return str(value or "").split("?", 1)[0].split("#", 1)[0]
         return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
-    def find_course_tab(self, port: int = 9222) -> str | None:
-        if self.preferred_ws_url:
+    def find_course_tab(self, port: int = 9222, *, current_page: bool = False) -> str | None:
+        if self.preferred_ws_url and not current_page:
             selected, self.preferred_ws_url = self.preferred_ws_url, None
             return selected
         try:
             targets = requests.get(f"http://127.0.0.1:{port}/json", timeout=3).json()
         except (requests.RequestException, ValueError):
             return None
-        for target in targets:
-            if target.get("type") == "page" and COURSE_TAB_URL_KEYWORD in target.get("url", ""):
-                return target.get("webSocketDebuggerUrl")
-        return None
+        tabs = [target for target in targets if target.get("type") == "page" and COURSE_TAB_URL_KEYWORD in target.get("url", "")]
+        if current_page and len(tabs) > 1:
+            self.emit("[刷课] 找到多个课件页面，请只保留要刷的课件标签页。", "warn")
+            return None
+        return tabs[0].get("webSocketDebuggerUrl") if tabs else None
 
     def attach(self) -> bool:
         if not self.ws_url:
@@ -3017,7 +3018,36 @@ class CourseController:
             return False
         return True
 
-    def start(self, config: CourseConfig) -> bool:
+    def _redo_current_quiz(self) -> bool:
+        selector = ".question-view .question-operation-area button.btn-redo[data-bind*='redoQuiz']"
+        target = self.eval_js("""(function() {
+            const buttons = document.querySelectorAll("%s");
+            if (buttons.length !== 1 || buttons[0].disabled) return null;
+            buttons[0].scrollIntoView({block: 'center', behavior: 'instant'});
+            const rect = buttons[0].getBoundingClientRect();
+            const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+            const hit = document.elementFromPoint(x, y);
+            return rect.width && rect.height && hit && (hit === buttons[0] || buttons[0].contains(hit)) ? {x, y} : null;
+        })()""" % selector)
+        if not target or not self.action_executor.execute_click(target["x"], target["y"]):
+            self.emit("[刷课] 未能点击整卷重做按钮，请确认当前测验允许重做。", "warn")
+            return False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = self.eval_js("""(function() {
+                const view = document.querySelector('.question-view');
+                return Boolean(view && !document.querySelector("%s") &&
+                    (view.querySelector('.limit-time-mask') || view.querySelector('.question-wrapper:not(.finished)')));
+            })()""" % selector)
+            if state is True:
+                self.emit("[刷课] 已进入测验重做。", "info")
+                return True
+            if self._stop_event.wait(0.25):
+                break
+        self.emit("[刷课] 未确认测验进入重做状态，请检查页面。", "warn")
+        return False
+
+    def start(self, config: CourseConfig, *, current_page: bool = False, redo_quiz: bool = False) -> bool:
         with self._lifecycle_lock:
             if self._running:
                 self.emit("[刷课] 控制器已在运行，无需重复启动。", "warn")
@@ -3059,7 +3089,10 @@ class CourseController:
                     self._event_queue.get_nowait()
                 except queue.Empty:
                     break
-            self.ws_url = self.find_course_tab()
+            if current_page:
+                self.preferred_ws_url = None
+                self.preferred_page_id = ""
+            self.ws_url = self.find_course_tab(current_page=True) if current_page else self.find_course_tab()
             if not self.ws_url:
                 self.state_machine.fail()
                 self.emit("[刷课] 未找到课件学习页。请先在浏览器打开 ua.dgut.edu.cn 课件学习页。", "warn")
@@ -3074,7 +3107,9 @@ class CourseController:
             self.state_machine.transition(CourseState.LOADING)
             bootstrap_state = self._read_bootstrap_state()
             preferred_page_id, self.preferred_page_id = self.preferred_page_id, ""
-            if preferred_page_id:
+            if current_page:
+                start_state = bootstrap_state if (bootstrap_state or {}).get("page") else None
+            elif preferred_page_id:
                 start_state = bootstrap_state if preferred_page_id == "*" or str((bootstrap_state or {}).get("page") or "") == preferred_page_id else None
             else:
                 start_state = self._return_to_course_start(bootstrap_state)
@@ -3084,6 +3119,17 @@ class CourseController:
                 self.stop()
                 return False
             bootstrap_state = start_state
+            if redo_quiz and not self._redo_current_quiz():
+                self.state_machine.fail()
+                self.stop()
+                return False
+            if redo_quiz:
+                bootstrap_state = self._read_bootstrap_state()
+                if not bootstrap_state or not bootstrap_state.get("page"):
+                    self.state_machine.fail()
+                    self.emit("[刷课] 重做后无法读取课件页面，请检查页面。", "warn")
+                    self.stop()
+                    return False
             course_name = str((bootstrap_state or {}).get("courseName") or "当前课程")
             self._emit_event(
                 "SESSION_STARTED", "success", "session",

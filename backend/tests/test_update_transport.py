@@ -163,3 +163,92 @@ def test_proxy_authentication_is_not_exposed_in_request_errors():
             transport.read("https://github.com/owner/repo")
     assert "secret" not in str(error.value)
     assert "user" not in str(error.value)
+
+
+class FakeFeedResponse:
+    def __init__(self, body: bytes = b"{}", status: int = 200):
+        self.status_code = status
+        self._body = body
+        self.closed = False
+
+    def iter_content(self, size):
+        yield self._body
+
+    def close(self):
+        self.closed = True
+
+
+def test_unusable_system_proxy_falls_back_to_direct_connection(monkeypatch):
+    """本机代理客户端常接受 CONNECT 却不转发，必须能自动回退直连。"""
+    transport = UpdateTransport()
+    routes = []
+
+    def fake_open(session, url, timeout, proxies):
+        routes.append(proxies)
+        if len(routes) == 1:
+            raise requests.exceptions.ReadTimeout("proxy handshake timed out")
+        return FakeFeedResponse(b'{"Assets":[]}')
+
+    monkeypatch.setattr("dgutbot.app.update_transport.UpdateTransport.proxies",
+                        staticmethod(lambda url: {"http": "http://127.0.0.1:65532",
+                                                  "https": "http://127.0.0.1:65532"}))
+    monkeypatch.setattr("dgutbot.app.update_transport.UpdateTransport._open", staticmethod(fake_open))
+
+    assert transport.read("https://github.com/owner/repo/releases/latest/download/releases.win.json") == b'{"Assets":[]}'
+    assert routes == [{"http": "http://127.0.0.1:65532", "https": "http://127.0.0.1:65532"}, {}]
+
+
+def test_direct_connection_alone_reports_the_original_failure(monkeypatch):
+    transport = UpdateTransport()
+    calls = []
+
+    def fake_open(session, url, timeout, proxies):
+        calls.append(proxies)
+        raise requests.exceptions.ReadTimeout("direct timed out")
+
+    monkeypatch.setattr("dgutbot.app.update_transport.UpdateTransport.proxies", staticmethod(lambda url: {}))
+    monkeypatch.setattr("dgutbot.app.update_transport.UpdateTransport._open", staticmethod(fake_open))
+
+    with pytest.raises(requests.Timeout):
+        transport.read("https://github.com/owner/repo/releases/latest/download/releases.win.json")
+    assert calls == [{}]
+
+
+def test_proxy_http_error_is_reported_without_direct_retry(monkeypatch):
+    transport = UpdateTransport()
+    calls = []
+    response = FakeFeedResponse(status=404)
+
+    def fake_open(session, url, timeout, proxies):
+        calls.append(proxies)
+        return response
+
+    monkeypatch.setattr(transport, "proxies", lambda url: {"https": "http://127.0.0.1:65532"})
+    monkeypatch.setattr(transport, "_open", fake_open)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        transport.read("https://github.com/owner/repo")
+    assert len(calls) == 1
+    assert response.closed
+
+
+def test_response_body_error_is_sanitized_without_retry(monkeypatch):
+    transport = UpdateTransport()
+    calls = []
+
+    class BrokenResponse(FakeFeedResponse):
+        def iter_content(self, size):
+            raise requests.ConnectionError("secret proxy credential")
+            yield b""
+
+    response = BrokenResponse()
+    def fake_open(session, url, timeout, proxies):
+        calls.append(proxies)
+        return response
+
+    monkeypatch.setattr(transport, "proxies", lambda url: {"https": "http://127.0.0.1:65532"})
+    monkeypatch.setattr(transport, "_open", fake_open)
+    with pytest.raises(requests.ConnectionError) as error:
+        transport.read("https://github.com/owner/repo")
+    assert "secret" not in str(error.value)
+    assert len(calls) == 1
+    assert response.closed

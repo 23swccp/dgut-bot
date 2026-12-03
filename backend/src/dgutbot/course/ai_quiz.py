@@ -198,7 +198,11 @@ class UlearningAiAnswerProvider:
                         return state
                     reason = "题目列表为空"
                 else:
-                    reason = "未读到原测验页或页面标识"
+                    reason = (f"课程状态读取成功={status.get('readOk', '未知')}，"
+                              f"课程页面标识存在={bool(page_id)}，测验区域存在={state.present}，"
+                              f"测验页面标识存在={bool(state.page_id)}，"
+                              f"测验读取情况={state.read_error or ('正常' if state.present else '未识别测验区域')}，"
+                              f"浏览器连接={status.get('connected', '未知')}")
                 if deadline is None:
                     deadline = monotonic() + PAGE_RECOVERY_SECONDS
                     self.emit(f"[刷课] {reason}，等待原测验页恢复。", "warn")
