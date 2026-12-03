@@ -23,7 +23,10 @@ from .update_transport import UpdateTransport
 
 
 GITHUB_NETWORK_HINT = "请开启支持 GitHub 的网络加速器后重试。"
-CHECK_TIMEOUT_SECONDS = 40.0
+# 必须大于传输层一次检查的最坏耗时，否则看门狗先开枪，用户只会看到笼统的超时。
+# 传输层一次 read 受 check_timeout=40 约束（代理路由约 17s 读超时 + 直连兜底），
+# 失败后还会重试一轮，合计约 81s。留余量取 90s。
+CHECK_TIMEOUT_SECONDS = 90.0
 CHECK_RETRY_DELAY_SECONDS = 1.0
 
 

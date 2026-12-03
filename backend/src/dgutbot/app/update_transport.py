@@ -24,7 +24,7 @@ _STALL_POLL_SECONDS = 1.0
 
 
 class UpdateTransport:
-    def __init__(self, *, check_timeout: float = 15, download_timeout: float = 1800):
+    def __init__(self, *, check_timeout: float = 40, download_timeout: float = 1800):
         self.check_timeout = check_timeout
         self.download_timeout = download_timeout
 
@@ -55,20 +55,39 @@ class UpdateTransport:
         return session.get(url, stream=True, timeout=UpdateTransport._timeouts(timeout),
                            proxies=proxies, headers=headers)
 
+    @staticmethod
+    def _remaining(deadline: float | None, timeout: float) -> float:
+        """距离 deadline 还剩多少秒；没有 deadline 就用整段预算。"""
+        if deadline is None:
+            return timeout
+        return deadline - time.monotonic()
+
     @contextmanager
     def response(self, url: str, timeout: float, *,
-                 headers: dict[str, str] | None = None, statuses: tuple[int, ...] = (200,)):
+                 headers: dict[str, str] | None = None, statuses: tuple[int, ...] = (200,),
+                 deadline: float | None = None):
         proxies = self.proxies(url)
-        # 代理无法建立连接时尝试直连。
+        # 代理无法建立连接时尝试直连。首条路由拿大头：有代理时它才是主路径，
+        # 直连只做兜底，不该平分预算。
         routes = [proxies, {}] if proxies else [{}]
+        if len(routes) > 1:
+            weights = [0.85] + [0.15 / (len(routes) - 1)] * (len(routes) - 1)
+        else:
+            weights = [1.0]
         last_error: Exception | None = None
-        for route_proxies in routes:
+        for index, route_proxies in enumerate(routes):
+            # 按权重切剩余预算，保证整次调用不会超过 deadline。
+            remaining = self._remaining(deadline, timeout)
+            if remaining <= 0:
+                last_error = requests.Timeout("更新请求超过总等待时间。")
+                break
+            route_timeout = max(1.0, remaining * weights[index] / 2)
             with requests.Session() as session:
                 # 不使用 netrc 或环境代理，避免匿名更新携带账户认证。
                 session.trust_env = False
                 session.max_redirects = 5
                 try:
-                    response = self._open(session, url, timeout, route_proxies, headers)
+                    response = self._open(session, url, route_timeout, route_proxies, headers)
                 except requests.Timeout:
                     last_error = requests.Timeout("更新请求超时，请检查系统代理或网络后重试。")
                     continue
@@ -97,7 +116,7 @@ class UpdateTransport:
         timeout = self.check_timeout if timeout is None else timeout
         deadline = time.monotonic() + timeout
         data = bytearray()
-        with self.response(url, timeout) as response:
+        with self.response(url, timeout, deadline=deadline) as response:
             for chunk in response.iter_content(64 * 1024):
                 if time.monotonic() > deadline:
                     raise requests.Timeout("更新请求超过总等待时间。")
@@ -152,7 +171,7 @@ class UpdateTransport:
                 activity = [time.monotonic()]
                 try:
                     with self.response(url, self.download_timeout, headers=extra,
-                                       statuses=(200, 206)) as response:
+                                       statuses=(200, 206), deadline=deadline) as response:
                         if received and response.status_code == 200:
                             # 服务端忽略了 Range，只能从头重来。
                             output.seek(0)
