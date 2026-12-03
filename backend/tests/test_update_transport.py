@@ -183,7 +183,7 @@ def test_unusable_system_proxy_falls_back_to_direct_connection(monkeypatch):
     transport = UpdateTransport()
     routes = []
 
-    def fake_open(session, url, timeout, proxies):
+    def fake_open(session, url, timeout, proxies, extra_headers=None):
         routes.append(proxies)
         if len(routes) == 1:
             raise requests.exceptions.ReadTimeout("proxy handshake timed out")
@@ -202,7 +202,7 @@ def test_direct_connection_alone_reports_the_original_failure(monkeypatch):
     transport = UpdateTransport()
     calls = []
 
-    def fake_open(session, url, timeout, proxies):
+    def fake_open(session, url, timeout, proxies, extra_headers=None):
         calls.append(proxies)
         raise requests.exceptions.ReadTimeout("direct timed out")
 
@@ -219,7 +219,7 @@ def test_proxy_http_error_is_reported_without_direct_retry(monkeypatch):
     calls = []
     response = FakeFeedResponse(status=404)
 
-    def fake_open(session, url, timeout, proxies):
+    def fake_open(session, url, timeout, proxies, extra_headers=None):
         calls.append(proxies)
         return response
 
@@ -241,7 +241,7 @@ def test_response_body_error_is_sanitized_without_retry(monkeypatch):
             yield b""
 
     response = BrokenResponse()
-    def fake_open(session, url, timeout, proxies):
+    def fake_open(session, url, timeout, proxies, extra_headers=None):
         calls.append(proxies)
         return response
 
