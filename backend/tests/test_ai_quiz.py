@@ -491,3 +491,29 @@ def test_provider_waits_for_fresh_status_instead_of_using_stale_page(monkeypatch
     assert provider.answer(page.handler(), controller, CourseConfig())["state"] == "completed"
     assert bridge.calls == 1
     assert any("等待原测验页恢复" in text for text, _ in logs)
+
+
+def test_recovery_timeout_reports_which_page_reads_failed(monkeypatch):
+    page, bridge, logs, provider, controller = provider_setup([])
+    def reply_with_missing_status(request_id, questions):
+        controller.status_snapshot = lambda: {"readOk": False, "connected": False, "page": {"id": "page"}}
+        return valid_for(request_id, questions)
+    bridge.values = [reply_with_missing_status]
+    monkeypatch.setattr("dgutbot.course.ai_quiz.PAGE_RECOVERY_SECONDS", 0)
+    with pytest.raises(AgentError, match="课程状态读取成功=False") as error:
+        provider.answer(page.handler(), controller, CourseConfig())
+    assert "测验区域存在=True" in str(error.value)
+    assert "浏览器连接=False" in str(error.value)
+    assert any("课程状态读取成功=False" in text for text, _ in logs)
+    assert page.actions == []
+
+
+def test_failed_option_reports_geometry_without_question_or_answer():
+    page, bridge, _logs, provider, controller = provider_setup([valid_for])
+    page.fail_click = True
+    with pytest.raises(AgentError, match="题目序号=1") as error:
+        provider.answer(page.handler(), controller, CourseConfig())
+    assert "坐标=(10, 10)" in str(error.value)
+    assert "视口=200×200" in str(error.value)
+    assert "尝试次数=3" in str(error.value)
+    assert "2+2" not in str(error.value)
