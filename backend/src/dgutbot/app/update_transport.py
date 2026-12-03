@@ -30,24 +30,48 @@ class UpdateTransport:
                 proxies[scheme] = value if "://" in value else "http://" + value
         return proxies
 
+    @staticmethod
+    def _open(session: requests.Session, url: str, timeout: float, proxies: dict[str, str]):
+        return session.get(url, stream=True, timeout=(min(5, timeout), min(10, timeout)),
+                           proxies=proxies, headers={"Accept-Encoding": "identity",
+                           "User-Agent": "DgutBot-Updater"})
+
     @contextmanager
     def response(self, url: str, timeout: float):
-        # 禁用隐式 netrc/环境代理，再显式应用系统代理，避免匿名更新携带账户认证。
-        with requests.Session() as session:
-            session.trust_env = False
-            session.max_redirects = 5
-            try:
-                with session.get(url, stream=True, timeout=(min(5, timeout), min(10, timeout)),
-                                 proxies=self.proxies(url), headers={"Accept-Encoding": "identity",
-                                 "User-Agent": "DgutBot-Updater"}) as response:
+        proxies = self.proxies(url)
+        # 代理无法建立连接时尝试直连。
+        routes = [proxies, {}] if proxies else [{}]
+        last_error: Exception | None = None
+        for route_proxies in routes:
+            with requests.Session() as session:
+                # 不使用 netrc 或环境代理，避免匿名更新携带账户认证。
+                session.trust_env = False
+                session.max_redirects = 5
+                try:
+                    response = self._open(session, url, timeout, route_proxies)
+                except requests.Timeout:
+                    last_error = requests.Timeout("更新请求超时，请检查系统代理或网络后重试。")
+                    continue
+                except requests.RequestException as error:
+                    # requests 异常可能包含代理认证和重定向 URL，不直接返回原始异常。
+                    last_error = requests.ConnectionError(
+                        f"更新请求连接失败（{type(error).__name__}），请检查系统代理或网络。")
+                    continue
+                try:
                     if response.status_code != 200:
                         raise RuntimeError(f"更新请求 HTTP {response.status_code}")
-                    yield response
-            except requests.Timeout:
-                raise requests.Timeout("更新请求超时，请检查系统代理或网络后重试。") from None
-            except requests.RequestException as error:
-                # requests 异常可能包含代理认证和重定向 URL，不直接返回原始异常。
-                raise requests.ConnectionError(f"更新请求连接失败（{type(error).__name__}），请检查系统代理或网络。") from None
+                    try:
+                        yield response
+                    except requests.Timeout:
+                        raise requests.Timeout("更新请求超时，请检查系统代理或网络后重试。") from None
+                    except requests.RequestException as error:
+                        raise requests.ConnectionError(
+                            f"更新请求连接失败（{type(error).__name__}），请检查系统代理或网络。") from None
+                    return
+                finally:
+                    response.close()
+        assert last_error is not None
+        raise last_error
 
     def read(self, url: str, *, timeout: float | None = None, limit: int = 8 * 1024 * 1024) -> bytes:
         timeout = self.check_timeout if timeout is None else timeout
