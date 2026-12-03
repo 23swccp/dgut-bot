@@ -1657,18 +1657,19 @@ class CourseController:
             return str(value or "").split("?", 1)[0].split("#", 1)[0]
         return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
-    def find_course_tab(self, port: int = 9222) -> str | None:
-        if self.preferred_ws_url:
+    def find_course_tab(self, port: int = 9222, *, current_page: bool = False) -> str | None:
+        if self.preferred_ws_url and not current_page:
             selected, self.preferred_ws_url = self.preferred_ws_url, None
             return selected
         try:
             targets = requests.get(f"http://127.0.0.1:{port}/json", timeout=3).json()
         except (requests.RequestException, ValueError):
             return None
-        for target in targets:
-            if target.get("type") == "page" and COURSE_TAB_URL_KEYWORD in target.get("url", ""):
-                return target.get("webSocketDebuggerUrl")
-        return None
+        tabs = [target for target in targets if target.get("type") == "page" and COURSE_TAB_URL_KEYWORD in target.get("url", "")]
+        if current_page and len(tabs) > 1:
+            self.emit("[刷课] 找到多个课件页面，请只保留要刷的课件标签页。", "warn")
+            return None
+        return tabs[0].get("webSocketDebuggerUrl") if tabs else None
 
     def attach(self) -> bool:
         if not self.ws_url:
@@ -3016,7 +3017,7 @@ class CourseController:
             return False
         return True
 
-    def start(self, config: CourseConfig) -> bool:
+    def start(self, config: CourseConfig, *, current_page: bool = False) -> bool:
         with self._lifecycle_lock:
             if self._running:
                 self.emit("[刷课] 控制器已在运行，无需重复启动。", "warn")
@@ -3058,7 +3059,10 @@ class CourseController:
                     self._event_queue.get_nowait()
                 except queue.Empty:
                     break
-            self.ws_url = self.find_course_tab()
+            if current_page:
+                self.preferred_ws_url = None
+                self.preferred_page_id = ""
+            self.ws_url = self.find_course_tab(current_page=True) if current_page else self.find_course_tab()
             if not self.ws_url:
                 self.state_machine.fail()
                 self.emit("[刷课] 未找到课件学习页。请先在浏览器打开 ua.dgut.edu.cn 课件学习页。", "warn")
@@ -3073,7 +3077,9 @@ class CourseController:
             self.state_machine.transition(CourseState.LOADING)
             bootstrap_state = self._read_bootstrap_state()
             preferred_page_id, self.preferred_page_id = self.preferred_page_id, ""
-            if preferred_page_id:
+            if current_page:
+                start_state = bootstrap_state if (bootstrap_state or {}).get("page") else None
+            elif preferred_page_id:
                 start_state = bootstrap_state if preferred_page_id == "*" or str((bootstrap_state or {}).get("page") or "") == preferred_page_id else None
             else:
                 start_state = self._return_to_course_start(bootstrap_state)

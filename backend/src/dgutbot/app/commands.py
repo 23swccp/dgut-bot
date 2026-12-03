@@ -520,6 +520,7 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": resumed, "signStatus": backend.sign_monitor_status(),
                 "error": "" if resumed else "请先登录原学生账号；恢复记录将保留"}
     if command == "start_course_helper":
+        start_options = {"current_page": True} if payload.get("currentPage") else {}
         if backend.config.course_quiz_auto_answer:
             try:
                 AI_BRIDGE.probe()
@@ -528,9 +529,9 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             provider = UlearningAiAnswerProvider(
                 AI_BRIDGE, backend.course_controller.emit, backend.config.course_ai_model_id,
             )
-            started = backend.start_course_helper(quiz_mode="ai", ai_provider=provider)
+            started = backend.start_course_helper(quiz_mode="ai", ai_provider=provider, **start_options)
             return {"ok": started, "quizAutoAnswerArmed": backend.config.course_quiz_auto_answer}
-        return {"ok": backend.start_course_helper()}
+        return {"ok": backend.start_course_helper(**start_options)}
     if command == "stop_course_helper":
         backend.stop_course_helper()
         return {"ok": True}
