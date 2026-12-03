@@ -17,6 +17,12 @@ export type CourseScanStatus = {
   cachedAt: string; fromCache: boolean; stopping?: boolean; error: string; openPhase: string; openError: string; selectedId: string;
 };
 
+export function isLearningActive(openPhase: string, running: boolean | undefined): boolean {
+  return running === true
+    || ["opening", "waiting_page", "validating", "connected", "starting"].includes(openPhase)
+    || (openPhase === "started" && running === undefined);
+}
+
 export function lessonProgress(item: LessonItem): number {
   return Math.round(item.completionPercent ?? (item.completionStatus === "completed" ? 100 : 0));
 }

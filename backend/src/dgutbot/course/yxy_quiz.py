@@ -223,6 +223,7 @@ class QuizState:
     page_id: str = ""
     start_required: bool = False
     start_button: dict | None = None
+    read_error: str = ""
 
 
 class QuizHandler:
@@ -260,12 +261,12 @@ class QuizHandler:
     def read_state(self) -> QuizState:
         value = self._evaluate(QUIZ_STATE_JS)
         if not isinstance(value, str):
-            return QuizState(present=False)
+            return QuizState(present=False, read_error="脚本未返回页面数据")
         try:
             data = json.loads(value)
         except (TypeError, ValueError):
             self._log("读取测验页面状态失败，稍后重试", "warn")
-            return QuizState(present=False)
+            return QuizState(present=False, read_error="页面数据不是有效 JSON")
         questions = [Question(
             qid=item["qid"], finished=item["finished"], type=item["type"], title=item["title"],
             has_media=bool(item.get("hasMedia", False)), choices=item.get("choices") or [],
@@ -410,14 +411,15 @@ class QuizExecutor:
 
     def _set_option(self, qid: str, label: str, selected: bool, guard: Callable[[], QuizState]) -> None:
         h = self.handler
-        for _attempt in range(3):
+        for attempt in range(1, 4):
             # 每次点击（包括失败重试）都重新读取坐标，避免滚动后复用旧目标。
             state = guard()
             question = next(q for q in state.questions if q.qid == qid)
             options = question.judgment if question.type == "判断题" else question.choices
             target = next((item for item in options if item["label"] == label), None)
             if target is None:
-                raise AgentError("QUIZ_APPLY_FAILED", "The answer target is unavailable.")
+                raise AgentError("QUIZ_APPLY_FAILED",
+                                 f"The answer target is unavailable. 题目序号={state.questions.index(question) + 1}，题型={question.type}，识别选项数={len(options)}。")
             if bool(target.get("selected")) == selected:
                 return
             h._click_in_viewport(target["pos"], state.viewport)
@@ -427,7 +429,14 @@ class QuizExecutor:
         options = question.judgment if question.type == "判断题" else question.choices
         target = next((item for item in options if item["label"] == label), None)
         if target is None or bool(target.get("selected")) != selected:
-            raise AgentError("QUIZ_APPLY_FAILED", "The answer target could not be selected.")
+            pos = target["pos"] if target else {}
+            raise AgentError(
+                "QUIZ_APPLY_FAILED",
+                f"The answer target could not be selected. 题目序号={state.questions.index(question) + 1}，"
+                f"题型={question.type}，已识别目标={target is not None}，"
+                f"坐标=({pos.get('x')}, {pos.get('y')})，视口={state.viewport.get('w')}×{state.viewport.get('h')}，"
+                f"目标命中={pos.get('pointMatches')}，目标可用={pos.get('enabled')}，尝试次数={attempt}。",
+            )
 
     def execute(self, answers: dict[str, Any], guard, before_submit) -> dict[str, Any]:
         h = self.handler

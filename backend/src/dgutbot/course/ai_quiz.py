@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from time import monotonic
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from dgutbot.experimental.ulearning_ai import UlearningAiError
 from dgutbot.experimental.ai_router import AiReplyValidationError, AiRouter
 
 
+PAGE_RECOVERY_SECONDS = 5.0
 PROMPT_LIMIT = 28_000
 
 
@@ -158,28 +160,56 @@ class UlearningAiAnswerProvider:
         session_id = controller._session_id
         reader = QuizReader(handler)
         initial = reader.read()
-        if not initial.present or not initial.page_id:
-            raise AgentError("QUIZ_PAGE_CHANGED", "The quiz page is unavailable or changed.")
-        initial_page_id = initial.page_id
+        initial_page_id = initial.page_id if initial.present else ""
+        if not initial_page_id:
+            status = controller.status_snapshot()
+            if status.get("readOk", True):
+                initial_page_id = str((status.get("page") or {}).get("id") or "")
+        if not initial_page_id:
+            raise AgentError("QUIZ_PAGE_CHANGED", "未能确定本次测验的页面标识。")
+
+        def check_session() -> None:
+            if controller._stop_event.is_set() or not controller._running or controller._session_id != session_id:
+                raise AgentError("QUIZ_PAGE_CHANGED", "刷课已停止或会话已更换。")
 
         def session_guard() -> QuizState:
-            # 弹窗关闭后，重新读取页面和题目；点击前取得的状态不能用于作答。
-            for dismissed in range(4):
+            deadline = None
+            dismissed = 0
+            while True:
+                check_session()
                 status = controller.status_snapshot()
-                page_id = str((status.get("page") or {}).get("id") or "")
-                if not controller._running or controller._session_id != session_id or page_id != initial_page_id:
-                    raise AgentError("QUIZ_PAGE_CHANGED", "The course session or page has changed.")
+                page_id = str((status.get("page") or {}).get("id") or "") if status.get("readOk", True) else ""
                 state = reader.read()
-                if not state.present or state.page_id != initial_page_id:
-                    break
-                if not state.modal:
-                    return state
-                signature = state.modal.get("signature")
-                if (dismissed == 3 or not config.auto_dismiss_dialog or not signature
-                        or state.modal.get("page") != initial_page_id
-                        or not controller._handle_classified_dialog(expected=signature, quiz_session=session_id)):
-                    break
-            raise AgentError("QUIZ_PAGE_CHANGED", "The quiz page is unavailable or changed.")
+                check_session()
+                if any(value and value != initial_page_id for value in (page_id, state.page_id)):
+                    raise AgentError("QUIZ_PAGE_CHANGED", "测验已切换页面，已放弃本页答题。")
+                if page_id and state.page_id and state.present:
+                    if state.modal:
+                        signature = state.modal.get("signature")
+                        if (dismissed >= 3 or not config.auto_dismiss_dialog or not signature
+                                or state.modal.get("page") != initial_page_id
+                                or not controller._handle_classified_dialog(expected=signature, quiz_session=session_id)):
+                            raise AgentError("QUIZ_PAGE_CHANGED", "测验弹窗需要手动处理。")
+                        dismissed += 1
+                        continue
+                    if state.questions or state.start_required:
+                        if deadline is not None:
+                            self.emit("[刷课] 已重新读取原测验页。", "info")
+                        return state
+                    reason = "题目列表为空"
+                else:
+                    reason = (f"课程状态读取成功={status.get('readOk', '未知')}，"
+                              f"课程页面标识存在={bool(page_id)}，测验区域存在={state.present}，"
+                              f"测验页面标识存在={bool(state.page_id)}，"
+                              f"测验读取情况={state.read_error or ('正常' if state.present else '未识别测验区域')}，"
+                              f"浏览器连接={status.get('connected', '未知')}")
+                if deadline is None:
+                    deadline = monotonic() + PAGE_RECOVERY_SECONDS
+                    self.emit(f"[刷课] {reason}，等待原测验页恢复。", "warn")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise AgentError("QUIZ_PAGE_CHANGED", f"等待测验页恢复超时：{reason}。")
+                controller._stop_event.wait(min(0.25, remaining))
 
         initial = session_guard()
         if initial.start_required:
@@ -188,8 +218,8 @@ class UlearningAiAnswerProvider:
                 raise AgentError("QUIZ_APPLY_FAILED", "The timed quiz could not be started.")
             initial = session_guard()
         all_questions = reader.questions(initial)
-        if not initial.present or not initial.page_id or not all_questions:
-            raise AgentError("QUIZ_PAGE_CHANGED", "The quiz page is unavailable or changed.")
+        if not all_questions:
+            raise AgentError("QUIZ_PAGE_CHANGED", "当前测验没有待答题目。")
         eligible = [question for question in all_questions if self._enabled(question, config)]
         if not eligible:
             return {"state": "skipped", "reason": "当前测验没有已启用的可答题型"}
@@ -199,7 +229,7 @@ class UlearningAiAnswerProvider:
         def guard() -> QuizState:
             state = session_guard()
             if state.start_required or reader.questions(state) != all_questions:
-                raise AgentError("QUIZ_PAGE_CHANGED", "The quiz structure has changed.")
+                raise AgentError("QUIZ_PAGE_CHANGED", "测验题目已变化，已放弃原答案。")
             return state
 
         self.emit(f"[刷课] 已提取 {len(eligible)} 道待答题，准备交给课程 AI。", "info")

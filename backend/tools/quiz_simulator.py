@@ -13,6 +13,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from threading import Event
 from urllib.request import urlopen
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -311,7 +312,7 @@ def run_case(
                 "answers": [values[q["type"]] for q in envelope["questions"]]}), upstream_tool_calls=())
 
         bridge = SimpleNamespace(models=lambda: (AiModel(1, "合成模型"),), complete=complete)
-        controller = SimpleNamespace(_running=True, _session_id="synthetic")
+        controller = SimpleNamespace(_running=True, _session_id="synthetic", _stop_event=Event())
         controller.status_snapshot = lambda: {"page": {"id": handler.read_state().page_id}}
         outcome = UlearningAiAnswerProvider(bridge, lambda *_: None).answer(handler, controller,
             CourseConfig(quiz_mode="ai", quiz_choice_enabled=choice,

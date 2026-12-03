@@ -1,4 +1,5 @@
 import json
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -188,7 +189,7 @@ def provider_setup(values):
     bridge = ReplyBridge(values)
     logs = []
     provider = UlearningAiAnswerProvider(bridge, lambda text, kind: logs.append((text, kind)))
-    controller = SimpleNamespace(_running=True, _session_id="session")
+    controller = SimpleNamespace(_running=True, _session_id="session", _stop_event=Event())
     controller.status_snapshot = lambda: {"page": {"id": "page"}}
     return page, bridge, logs, provider, controller
 
@@ -237,7 +238,7 @@ def test_provider_warns_but_answers_media_question():
 def test_provider_rejects_page_change_before_input():
     page, _bridge, _logs, provider, controller = provider_setup([valid_for])
     controller.status_snapshot = lambda: {"page": {"id": "other"}}
-    with pytest.raises(AgentError, match="changed"):
+    with pytest.raises(AgentError, match="切换页面"):
         provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))
     assert page.actions == []
 
@@ -290,7 +291,7 @@ def test_provider_rechecks_quiz_after_dismissing_dialog(outcome):
         assert provider.answer(page.handler(), controller, config)["state"] == "completed"
         assert page.actions.count(("click", 90)) == 1
     else:
-        with pytest.raises(AgentError, match="changed"):
+        with pytest.raises(AgentError, match="题目已变化|弹窗"):
             provider.answer(page.handler(), controller, config)
         assert page.actions == []
     assert dismissed == ([] if outcome == "disabled" else [("suspend-dialog", "session")])
@@ -443,3 +444,76 @@ def test_short_answer_respects_text_toggle():
     result = provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai", quiz_blank_enabled=False))
     assert result["state"] == "completed"
     assert not any(action[0] == "type" for action in page.actions)
+
+
+@pytest.mark.parametrize("outcome", ["resume", "stop", "timeout", "different"])
+def test_quiz_recovery_after_ai_reply(outcome, monkeypatch):
+    page, bridge, logs, provider, controller = provider_setup([])
+    original = page.state["questions"]
+
+    def reply_with_page_loading(request_id, questions):
+        page.state["questions"] = []
+        return valid_for(request_id, questions)
+
+    def on_wait(_seconds):
+        assert page.actions == []
+        if outcome == "stop":
+            controller._stop_event.set()
+        else:
+            page.state["questions"] = original
+            if outcome == "different":
+                page.state["pageId"] = "other"
+
+    bridge.values = [reply_with_page_loading]
+    monkeypatch.setattr(controller._stop_event, "wait", on_wait)
+    if outcome == "timeout":
+        monkeypatch.setattr("dgutbot.course.ai_quiz.PAGE_RECOVERY_SECONDS", 0)
+    if outcome == "resume":
+        assert provider.answer(page.handler(), controller, CourseConfig())["state"] == "completed"
+        assert page.actions.count(("click", 90)) == 1
+    else:
+        reason = {"stop": "已停止", "timeout": "超时：题目列表为空", "different": "切换页面"}[outcome]
+        with pytest.raises(AgentError, match=reason):
+            provider.answer(page.handler(), controller, CourseConfig())
+        assert page.actions == []
+    assert bridge.calls == 1
+    assert sum("等待原测验页恢复" in text for text, _ in logs) == 1
+
+
+def test_provider_waits_for_fresh_status_instead_of_using_stale_page(monkeypatch):
+    page, bridge, logs, provider, controller = provider_setup([valid_for])
+    statuses = iter([
+        {"readOk": False, "page": {"id": "previous"}},
+        {"readOk": True, "page": {"id": "page"}},
+    ])
+    controller.status_snapshot = lambda: next(statuses, {"readOk": True, "page": {"id": "page"}})
+    monkeypatch.setattr(controller._stop_event, "wait", lambda _seconds: None)
+    assert provider.answer(page.handler(), controller, CourseConfig())["state"] == "completed"
+    assert bridge.calls == 1
+    assert any("等待原测验页恢复" in text for text, _ in logs)
+
+
+def test_recovery_timeout_reports_which_page_reads_failed(monkeypatch):
+    page, bridge, logs, provider, controller = provider_setup([])
+    def reply_with_missing_status(request_id, questions):
+        controller.status_snapshot = lambda: {"readOk": False, "connected": False, "page": {"id": "page"}}
+        return valid_for(request_id, questions)
+    bridge.values = [reply_with_missing_status]
+    monkeypatch.setattr("dgutbot.course.ai_quiz.PAGE_RECOVERY_SECONDS", 0)
+    with pytest.raises(AgentError, match="课程状态读取成功=False") as error:
+        provider.answer(page.handler(), controller, CourseConfig())
+    assert "测验区域存在=True" in str(error.value)
+    assert "浏览器连接=False" in str(error.value)
+    assert any("课程状态读取成功=False" in text for text, _ in logs)
+    assert page.actions == []
+
+
+def test_failed_option_reports_geometry_without_question_or_answer():
+    page, bridge, _logs, provider, controller = provider_setup([valid_for])
+    page.fail_click = True
+    with pytest.raises(AgentError, match="题目序号=1") as error:
+        provider.answer(page.handler(), controller, CourseConfig())
+    assert "坐标=(10, 10)" in str(error.value)
+    assert "视口=200×200" in str(error.value)
+    assert "尝试次数=3" in str(error.value)
+    assert "2+2" not in str(error.value)
