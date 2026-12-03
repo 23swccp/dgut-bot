@@ -3,6 +3,7 @@
 import json
 import unittest
 from unittest.mock import Mock, patch
+from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from dgutbot.course.yxy_course import (
     COURSE_TAB_URL_KEYWORD,
@@ -379,6 +380,31 @@ class ActionExecutorTests(unittest.TestCase):
         self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": True}), sent)
         self.assertNotIn(("Page.bringToFront", None), sent)
         controller.stop()
+
+    def test_receive_timeout_keeps_connection_until_actual_disconnect(self):
+        controller = CourseController(lambda _text, _kind: None)
+        controller._running = True
+        controller.ws = Mock()
+        responses = iter([
+            WebSocketTimeoutException("idle"), WebSocketTimeoutException("idle"),
+            json.dumps({"id": 42, "result": {"value": "ok"}}),
+            WebSocketConnectionClosedException("closed"),
+        ])
+
+        def receive():
+            self.assertFalse(controller._connection_lost.is_set())
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        controller.ws.recv.side_effect = receive
+
+        controller._recv_loop()
+
+        self.assertEqual(controller._responses[42], {"value": "ok"})
+        self.assertEqual(controller.ws.recv.call_count, 4)
+        self.assertTrue(controller._connection_lost.is_set())
 
     def test_navigation_retries_are_bounded_when_postcondition_fails(self):
         calls = []

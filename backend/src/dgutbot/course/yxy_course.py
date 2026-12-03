@@ -26,7 +26,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
-from websocket import create_connection
+from websocket import WebSocketTimeoutException, create_connection
 
 from dgutbot.course.yxy_quiz import QuizHandler
 from dgutbot.course.dialogs import DIALOG_POLICY_JS, handle_dialog
@@ -1769,6 +1769,8 @@ class CourseController:
                     if not raw:
                         continue
                     message = json.loads(raw)
+                except WebSocketTimeoutException:
+                    continue
                 except Exception:
                     break
                 if "id" in message:
