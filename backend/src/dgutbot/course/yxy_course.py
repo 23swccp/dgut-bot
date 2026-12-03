@@ -1586,7 +1586,7 @@ class CourseController:
         self.action_executor = ActionExecutor(
             self._cdp_call,
             self.eval_js,
-            is_running=lambda: self._running,
+            is_running=lambda: self._running and not self._stop_event.is_set(),
             natural_interactions=True,
         )
 
@@ -2495,7 +2495,7 @@ class CourseController:
             handler = QuizHandler(
                 evaluate=self.eval_js, click=self.action_executor.execute_click,
                 type_text=self.action_executor.insert_text,
-                is_running=lambda: self._running and self._session_id == quiz_session,
+                is_running=lambda: self._running and not self._stop_event.is_set() and self._session_id == quiz_session,
                 log=lambda *_args: None, dry_run=False, jitter=0,
                 start_attempts=self._quiz_start_attempts,
                 dialog_attempts=self._dialog_attempts,
@@ -2518,9 +2518,10 @@ class CourseController:
                 data={"completed": completed, "skipped": 0, "failed": 0},
             )
         except Exception as error:
+            if self._session_id != quiz_session or self._stop_event.is_set():
+                return
             self.emit(f"[刷课] {label} 测验处理失败：{error}", "warn")
-            if self._session_id == quiz_session:
-                self.stop()
+            self.stop()
         finally:
             if self._session_id == quiz_session:
                 with self._quiz_gate_lock:
@@ -3125,13 +3126,13 @@ class CourseController:
     def stop(self) -> None:
         with self._lifecycle_lock:
             was_active = self._running or self.ws is not None
+            self._stop_event.set()
             if self.ws is not None and self._running:
                 try:
                     self._cdp_eval("window.__yxy_controller && window.__yxy_controller.cleanup()", timeout=3.0)
                 except Exception:
                     pass
             self._running = False
-            self._stop_event.set()
             self.state_machine.stop()
             self._event_queue.put(None)
             if self.ws is not None:

@@ -67,6 +67,7 @@ export function CourseLearningPanel({
   const taskError = scan.openError || runningStatus?.resourceError?.message;
   const taskLabel = runningStatus
     ? runStateLabel(runningStatus)
+    : scan.openPhase === "started" && status && !status.running ? "刷课已停止"
     : openPhaseLabel(scan.openPhase) || (active ? "正在启动" : "");
   const courseName = runningStatus?.courseName || selected?.courseName;
   const pageName = runningStatus?.page?.name || selected?.title;

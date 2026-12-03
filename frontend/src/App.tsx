@@ -15,7 +15,7 @@ import { CoursewareExportPanel } from "./CoursewareExportPanel";
 import { CourseLearningPanel } from "./CourseLearningPanel";
 import { addSignEvent, signEventView, type SignEvent } from "./signObservability";
 import { filterSignChoices, firstSignChoiceCursor, SelectedSignChoice, SignChoicePicker, stepSignChoiceCursor, type SignChoice } from "./SignChoicePicker";
-import { type CourseScanStatus, type LessonItem } from "./courseScanView";
+import { isLearningActive, type CourseScanStatus, type LessonItem } from "./courseScanView";
 import "./courseScan.css";
 import "./homeworkInput.css";
 
@@ -438,9 +438,7 @@ function App() {
   const nextCheckSeconds = signStatus.running && lastCheckMs
     ? Math.max(0, signStatus.intervalSeconds - Math.floor((Date.now() - lastCheckMs) / 1000))
     : 0;
-  const learningActive = Boolean(courseStatus?.running)
-    || ["opening", "waiting_page", "validating", "connected", "starting"].includes(courseScan.openPhase)
-    || (courseScan.openPhase === "started" && !courseStatus?.completed);
+  const learningActive = isLearningActive(courseScan.openPhase, courseStatus?.running);
 
   return <div className="app-shell"><main className="content">
     {notice && <div className="toast" role="alert" onClick={() => setNotice("")}>{notice}</div>}

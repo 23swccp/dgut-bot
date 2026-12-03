@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lessonProgress, lessonStudyAction, lessonStudyTime, openPhaseLabel, type LessonGroup } from "./courseScanView";
+import { isLearningActive, lessonProgress, lessonStudyAction, lessonStudyTime, openPhaseLabel, type LessonGroup } from "./courseScanView";
 
 const groups: LessonGroup[] = [{ courseId: "1", courseName: "系统工程", items: [{
   id: "x", courseId: "1", classId: "", courseName: "系统工程", teacherName: "教师",
@@ -9,6 +9,14 @@ const groups: LessonGroup[] = [{ courseId: "1", courseName: "系统工程", item
 }]}];
 
 describe("course scan view", () => {
+  it("uses the current controller status after launch", () => {
+    expect(isLearningActive("started", false)).toBe(false);
+    expect(isLearningActive("started", true)).toBe(true);
+    expect(isLearningActive("started", undefined)).toBe(true);
+    expect(isLearningActive("starting", false)).toBe(true);
+    expect(isLearningActive("idle", false)).toBe(false);
+  });
+
   it("formats progress and every auto-open stage", () => {
     expect(lessonProgress(groups[0].items[0])).toBe(35);
     expect(openPhaseLabel("waiting_page")).toBe("等待页面加载");
