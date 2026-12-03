@@ -520,7 +520,7 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": resumed, "signStatus": backend.sign_monitor_status(),
                 "error": "" if resumed else "请先登录原学生账号；恢复记录将保留"}
     if command == "start_course_helper":
-        start_options = {"current_page": True} if payload.get("currentPage") else {}
+        start_options = {"current_page": True, "redo_quiz": True} if payload.get("redoQuiz") is True else {"current_page": True} if payload.get("currentPage") else {}
         if backend.config.course_quiz_auto_answer:
             try:
                 AI_BRIDGE.probe()

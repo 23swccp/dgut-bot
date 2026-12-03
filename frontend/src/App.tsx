@@ -370,11 +370,11 @@ function App() {
     setCourseStatus(null);
     setCourseScan(current => ({ ...current, openPhase: "idle", openError: "", selectedId: "" }));
   }
-  async function startCurrentLesson() {
+  async function startCurrentLesson(redoQuiz = false) {
     if (learningActive || exitingLearning) return;
     setLearningError("");
     setExitingLearning(true);
-    const result = await call("start_course_helper", { currentPage: true });
+    const result = await call("start_course_helper", { currentPage: true, redoQuiz });
     setExitingLearning(false);
     if (!result.ok) setLearningError(result.error || "无法启动当前课件。请确认调试浏览器只打开了一个课件学习页，并查看运行日志。");
     else {
@@ -489,7 +489,7 @@ function App() {
           courseId={lessonCourseId} active={learningActive} exiting={exitingLearning} error={learningError}
           loginPending={!loginStatus?.authenticated} loginError={loginError} onOpenLogin={openSchoolLogin}
           onCourse={setLessonCourseId} onScan={refreshCourseScan} onCancelScan={cancelCourseScan}
-          onOpen={openScannedLesson} onExit={exitCourseLearning} onStartCurrent={startCurrentLesson} />
+          onOpen={openScannedLesson} onExit={exitCourseLearning} onStartCurrent={() => startCurrentLesson()} onRedoQuiz={() => startCurrentLesson(true)} />
         {exportVisited && <div className="settings-body course-export-body" hidden={courseSection !== "export"}><CoursewareExportPanel courses={courseChoices} onRefresh={refreshExportCourses} isVisible={courseSection === "export"} /></div>}
       </section>}
       {page !== "terminal" && page !== "learning" && <div className={`settings-body ${page === "about" ? "about-settings-body" : ""}`}>
