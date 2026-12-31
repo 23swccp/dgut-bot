@@ -522,10 +522,6 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
     if command == "start_course_helper":
         start_options = {"current_page": True, "redo_quiz": True} if payload.get("redoQuiz") is True else {"current_page": True} if payload.get("currentPage") else {}
         if backend.config.course_quiz_auto_answer:
-            try:
-                AI_BRIDGE.probe()
-            except UlearningAiError:
-                return {"ok": False, "error": "未找到可用的当前登录会话、课程 AI 或所选模型；请先从浏览器登录并读取课程。"}
             provider = UlearningAiAnswerProvider(
                 AI_BRIDGE, backend.course_controller.emit, backend.config.course_ai_model_id,
             )
@@ -581,19 +577,22 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
         item_id = str(payload.get("itemId") or "")
         if not item_id:
             return {"ok": False, "error": "缺少课件标识"}
-        if backend.course_helper_status().get("running"):
-            return {"ok": False, "error": "已有刷课任务正在运行，请先停止当前任务"}
-        if backend.course_scan_status().get("openPhase") in {"opening", "waiting_page", "validating", "connected", "starting"}:
-            return {"ok": False, "error": "正在打开所选课件，请勿重复点击"}
+        with backend._course_operation_lock:
+            if backend.course_helper_status().get("running"):
+                return {"ok": False, "error": "已有刷课任务正在运行，请先停止当前任务"}
+            if backend.course_scan_status().get("openPhase") in {"opening", "waiting_page", "validating", "connected", "starting", "retrying"}:
+                return {"ok": False, "error": "正在打开所选课件，请勿重复点击"}
+            generation = backend._auto_course_generation
 
-        def open_and_start() -> None:
-            backend.auto_open_course(
-                item_id,
-                lambda: bool(handle("start_course_helper", {}).get("ok")),
-            )
+            def open_and_start() -> None:
+                backend.auto_open_course(
+                    item_id,
+                    lambda: bool(handle("start_course_helper", {}).get("ok")),
+                    expected_generation=generation,
+                )
 
-        backend.course_scan.set_open_state("opening", selected_id=item_id)
-        threading.Thread(target=open_and_start, name="auto-open-course", daemon=True).start()
+            backend.course_scan.set_open_state("opening", selected_id=item_id)
+            threading.Thread(target=open_and_start, name="auto-open-course", daemon=True).start()
         return {"ok": True, "scan": backend.course_scan_status()}
     if command == "get_settings":
         return {"ok": True, "config": backend.config.to_mapping()}

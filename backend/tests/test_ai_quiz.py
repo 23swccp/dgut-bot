@@ -220,6 +220,57 @@ def test_provider_reports_failure_before_any_action_after_two_invalid_replies():
     assert bridge.calls == 2
 
 
+def test_provider_retries_temporary_failure_before_any_page_action():
+    from unittest.mock import Mock
+    from dgutbot.experimental.ulearning_ai import UlearningAiError
+
+    page, bridge, _logs, provider, controller = provider_setup([
+        UlearningAiError("The AI service request failed."),
+        UlearningAiError("The AI service request failed."), valid_for,
+    ])
+    controller._stop_event.wait = Mock(return_value=False)
+    assert provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))["state"] == "completed"
+    assert [call.args[0] for call in controller._stop_event.wait.call_args_list] == [5.0, 10.0]
+    assert bridge.calls == 3
+    assert page.actions.count(("click", 90)) == 1
+
+
+def test_provider_backoff_caps_and_stop_prevents_next_request():
+    from dgutbot.experimental.ulearning_ai import UlearningAiError
+
+    page, bridge, _, provider, controller = provider_setup([UlearningAiError("timeout")] * 9)
+    delays = []
+
+    def stop_after_backoff(delay):
+        delays.append(delay)
+        if len(delays) == 8:
+            controller._stop_event.set()
+
+    controller._stop_event.wait = stop_after_backoff
+    with pytest.raises(AgentError, match="已停止"):
+        provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))
+    assert delays == [5, 10, 20, 40, 80, 160, 300, 300]
+    assert bridge.calls == 8 and not page.actions
+
+
+def test_provider_rechecks_page_after_retry_wait():
+    from unittest.mock import Mock
+    from dgutbot.experimental.ulearning_ai import UlearningAiError
+
+    page, bridge, _logs, provider, controller = provider_setup([
+        UlearningAiError("The AI service request failed."), valid_for,
+    ])
+
+    def change_page(_delay):
+        page.state["pageId"] = "other"
+
+    controller._stop_event.wait = Mock(side_effect=change_page)
+    with pytest.raises(AgentError, match="切换页面"):
+        provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))
+    assert bridge.calls == 1
+    assert page.actions == []
+
+
 def test_provider_does_not_generate_again_after_page_action_failure():
     page, bridge, _logs, provider, controller = provider_setup([valid_for])
     page.fail_click = True
@@ -274,7 +325,7 @@ def test_provider_rechecks_quiz_after_dismissing_dialog(outcome):
     dismissed = []
 
     def answer(request_id, questions):
-        page.state["modal"] = {"page": "page", "signature": "suspend-dialog"}
+        page.state["modal"] = {"page": "page", "signature": "suspend-dialog", "policy": "resume"}
         return valid_for(request_id, questions)
 
     def dismiss(*, expected, quiz_session):
@@ -296,6 +347,31 @@ def test_provider_rechecks_quiz_after_dismissing_dialog(outcome):
         assert page.actions == []
     assert dismissed == ([] if outcome == "disabled" else [("suspend-dialog", "session")])
     assert bridge.calls == 1
+
+
+def test_provider_retries_recognized_dialog_without_repeating_ai_request():
+    from unittest.mock import Mock
+
+    page, bridge, _logs, provider, controller = provider_setup([])
+    attempts = []
+
+    def answer(request_id, questions):
+        page.state["modal"] = {"page": "page", "signature": "resume", "policy": "resume"}
+        return valid_for(request_id, questions)
+
+    def dismiss(**_kwargs):
+        attempts.append(1)
+        if len(attempts) < 5:
+            return False
+        page.state["modal"] = None
+        return True
+
+    bridge.values = [answer]
+    controller._handle_classified_dialog = dismiss
+    controller._stop_event.wait = Mock(return_value=False)
+    assert provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))["state"] == "completed"
+    assert len(attempts) == 5 and bridge.calls == 1
+    assert page.actions.count(("click", 90)) == 1
 
 
 def test_provider_starts_timed_quiz_before_reading_new_questions():
@@ -401,7 +477,7 @@ def test_provider_routes_across_quota_and_format_failures_before_submitting_once
 
 def test_provider_reports_failure_after_all_enabled_models_fail():
     page, bridge, _logs, provider, controller = provider_setup([
-        UlearningAiError("quota"), UlearningAiError("timeout"),
+        UlearningAiError("model unavailable"), UlearningAiError("model unavailable"),
     ])
     bridge.models = lambda: (AiModel(1, "通义千问"), AiModel(6, "本地版"))
     result = provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))
@@ -446,7 +522,7 @@ def test_short_answer_respects_text_toggle():
     assert not any(action[0] == "type" for action in page.actions)
 
 
-@pytest.mark.parametrize("outcome", ["resume", "stop", "timeout", "different"])
+@pytest.mark.parametrize("outcome", ["resume", "stop", "different"])
 def test_quiz_recovery_after_ai_reply(outcome, monkeypatch):
     page, bridge, logs, provider, controller = provider_setup([])
     original = page.state["questions"]
@@ -466,13 +542,11 @@ def test_quiz_recovery_after_ai_reply(outcome, monkeypatch):
 
     bridge.values = [reply_with_page_loading]
     monkeypatch.setattr(controller._stop_event, "wait", on_wait)
-    if outcome == "timeout":
-        monkeypatch.setattr("dgutbot.course.ai_quiz.PAGE_RECOVERY_SECONDS", 0)
     if outcome == "resume":
         assert provider.answer(page.handler(), controller, CourseConfig())["state"] == "completed"
         assert page.actions.count(("click", 90)) == 1
     else:
-        reason = {"stop": "已停止", "timeout": "超时：题目列表为空", "different": "切换页面"}[outcome]
+        reason = {"stop": "已停止", "different": "切换页面"}[outcome]
         with pytest.raises(AgentError, match=reason):
             provider.answer(page.handler(), controller, CourseConfig())
         assert page.actions == []
@@ -493,18 +567,17 @@ def test_provider_waits_for_fresh_status_instead_of_using_stale_page(monkeypatch
     assert any("等待原测验页恢复" in text for text, _ in logs)
 
 
-def test_recovery_timeout_reports_which_page_reads_failed(monkeypatch):
+def test_recovery_reports_failed_page_reads_until_stopped(monkeypatch):
     page, bridge, logs, provider, controller = provider_setup([])
     def reply_with_missing_status(request_id, questions):
         controller.status_snapshot = lambda: {"readOk": False, "connected": False, "page": {"id": "page"}}
         return valid_for(request_id, questions)
     bridge.values = [reply_with_missing_status]
-    monkeypatch.setattr("dgutbot.course.ai_quiz.PAGE_RECOVERY_SECONDS", 0)
-    with pytest.raises(AgentError, match="课程状态读取成功=False") as error:
+    monkeypatch.setattr(controller._stop_event, "wait", lambda _delay: controller._stop_event.set())
+    with pytest.raises(AgentError, match="已停止"):
         provider.answer(page.handler(), controller, CourseConfig())
-    assert "测验区域存在=True" in str(error.value)
-    assert "浏览器连接=False" in str(error.value)
     assert any("课程状态读取成功=False" in text for text, _ in logs)
+    assert any("测验区域存在=True" in text and "浏览器连接=False" in text for text, _ in logs)
     assert page.actions == []
 
 

@@ -26,7 +26,7 @@ from dgutbot.app.browser_paths import (
     is_browseros_neo, normalize_browser_path, resolve_browser_path, scan_browser_directory,
 )
 from dgutbot.domain.course_scan import (
-    AuthRequiredError, CourseScanService, DirectorySampleRequired, ScanCancelled,
+    RETRY_DELAYS, AuthRequiredError, CourseScanService, DirectorySampleRequired, ScanCancelled,
 )
 from dgutbot.domain.courseware_export import UA_BASE, CoursewareExportService, parse_directory
 from dgutbot.domain.courseware_filters import ExportOptions, export_options, source_kind
@@ -536,6 +536,8 @@ class SignBackend:
         )
         self._auto_course_lock = threading.Lock()
         self._auto_course_generation = 0
+        self._auto_course_cancel = threading.Event()
+        self._auto_course_target: str | None = None
 
     def resume_course_recovery(self) -> bool:
         """恢复事务不依赖课程列表：已退出的课程可能是账号唯一一门课。"""
@@ -1255,6 +1257,7 @@ class SignBackend:
         """停止课程页控制器，不关闭用户的浏览器标签页。"""
         with self._course_operation_lock:
             self._auto_course_generation += 1
+            self._auto_course_cancel.set()
             self.course_controller.stop()
             self.course_scan.reset_open_state()
 
@@ -1272,12 +1275,20 @@ class SignBackend:
                 values.add(str(value))
         return values
 
+    def _set_course_open_state(self, generation: int, phase: str, *, selected_id: str = "", error: str = "") -> None:
+        with self._course_operation_lock:
+            if generation != self._auto_course_generation:
+                raise ScanCancelled()
+            self.course_scan.set_open_state(phase, selected_id=selected_id, error=error)
+
     def _navigate_course_target(self, item: dict[str, Any], generation: int, timeout: float = 25.0) -> str:
+        if generation != self._auto_course_generation:
+            raise ScanCancelled()
         url = str(item.get("url") or "")
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.hostname != "ua.dgut.edu.cn" or "/learnCourse" not in parts.path:
-            raise RuntimeError("所选条目没有可验证的真实课件地址")
-        self.course_scan.set_open_state("opening", selected_id=item["id"])
+            raise ValueError("所选条目没有可验证的真实课件地址")
+        self._set_course_open_state(generation, "opening", selected_id=item["id"])
         try:
             targets = self.api._list_targets()
         except RuntimeError:
@@ -1286,36 +1297,73 @@ class SignBackend:
             deadline = time.monotonic() + 8
             targets = []
             while time.monotonic() < deadline and not targets:
+                if generation != self._auto_course_generation:
+                    raise ScanCancelled()
                 try:
                     targets = self.api._list_targets()
                 except RuntimeError:
                     time.sleep(0.2)
-        target = next((entry for entry in targets if entry.get("type") == "page" and "ua.dgut.edu.cn/learnCourse" in str(entry.get("url") or "")), None)
+        def matches_target(entry: dict[str, Any]) -> bool:
+            current = urlsplit(str(entry.get("url") or ""))
+            if (current.scheme, current.netloc, current.path, current.fragment) != (
+                    parts.scheme, parts.netloc, parts.path, parts.fragment):
+                return False
+            expected = parse_qs(parts.query, keep_blank_values=True)
+            actual = parse_qs(current.query, keep_blank_values=True)
+            return actual == expected
+
+        if self._auto_course_target:
+            target = next((entry for entry in targets if entry.get("type") == "page"
+                           and entry.get("webSocketDebuggerUrl") == self._auto_course_target), None)
+            if not target:
+                raise ValueError("课件标签页已关闭，已停止自动打开")
+            if not matches_target(target):
+                if "login" in str(target.get("url") or "").lower():
+                    raise AuthRequiredError("登录已失效")
+                raise ValueError("课件标签页已切换，已停止自动打开")
+        else:
+            target = next((entry for entry in targets if entry.get("type") == "page" and matches_target(entry)), None)
+        if generation != self._auto_course_generation:
+            raise ScanCancelled()
         if target is None:
-            self._open_debug_tab(url)
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                target = next((entry for entry in self.api._list_targets() if entry.get("type") == "page" and str(entry.get("url") or "") == url), None)
-                if target:
-                    break
-                time.sleep(0.15)
+            # 新建时直接使用 CDP 返回的目标，避免导航其他已打开的课程页。
+            try:
+                response = requests.put(
+                    f"http://127.0.0.1:{int(self.config.debug_port)}/json/new?{quote(url, safe='')}", timeout=5,
+                )
+                response.raise_for_status()
+                target = response.json()
+            except (requests.RequestException, ValueError) as error:
+                # 浏览器可能已创建标签页，仅回执丢失。下轮也会先查询同一地址。
+                target = next((entry for entry in self.api._list_targets()
+                               if entry.get("type") == "page" and matches_target(entry)), None)
+                if not target:
+                    raise RuntimeError("创建课件标签页失败") from error
         if not target or not target.get("webSocketDebuggerUrl"):
             raise RuntimeError("创建课件标签页超时")
+        self._auto_course_target = str(target["webSocketDebuggerUrl"])
         ws = create_connection(str(target["webSocketDebuggerUrl"]), timeout=10, enable_multithread=True)
         message_id = 0
         try:
             def call(method: str, params: dict, call_timeout: float = 10) -> dict:
                 nonlocal message_id
+                if generation != self._auto_course_generation:
+                    raise ScanCancelled()
                 message_id += 1
+                deadline = time.monotonic() + call_timeout
                 ws.settimeout(call_timeout)
                 ws.send(json.dumps({"id": message_id, "method": method, "params": params}))
                 while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("课件页面响应超时")
+                    ws.settimeout(remaining)
                     result = json.loads(ws.recv())
                     if result.get("id") == message_id:
                         if result.get("error"):
                             raise RuntimeError("浏览器拒绝打开所选课件")
                         return result.get("result") or {}
-            self.course_scan.set_open_state("waiting_page")
+            self._set_course_open_state(generation, "waiting_page")
             call("Page.enable", {})
             if self.token:
                 for cookie in (
@@ -1332,8 +1380,8 @@ class SignBackend:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if generation != self._auto_course_generation:
-                    raise RuntimeError("用户已停止自动启动")
-                self.course_scan.set_open_state("validating")
+                    raise ScanCancelled()
+                self._set_course_open_state(generation, "validating")
                 expression = """(function(){try{var o=function(v){return typeof v==='function'?v():v};var r=window.koLearnCourseViewModel;var c=r&&o(r.course),p=r&&o(r.currentPage);return {ready:!!(r&&p),url:location.href,courseId:String(c&&o(c.id)||''),classId:String(c&&o(c.classId)||''),pageId:String(p&&o(p.id)||''),course:String(c&&o(c.id)||''),page:String(p&&o(p.id)||'')};}catch(e){return {ready:false,url:location.href}}})()"""
                 response = call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, 5)
                 state = ((response.get("result") or {}).get("value") or {})
@@ -1345,48 +1393,82 @@ class SignBackend:
                     expected = {str(item[key]) for key in ("courseId", "classId", "chapterId", "pageId") if item.get(key)}
                     actual = self._target_identifiers(current_url, state)
                     if expected and not expected.issubset(actual):
-                        raise RuntimeError("页面与所选课件不匹配，未启动刷课")
+                        raise ValueError("页面与所选课件不匹配，未启动刷课")
                     return str(target["webSocketDebuggerUrl"])
                 time.sleep(0.25)
         finally:
             ws.close()
         raise RuntimeError("课件页面加载超时")
 
-    def auto_open_course(self, item_id: str, start: Callable[[], bool]) -> bool:
+    def auto_open_course(self, item_id: str, start: Callable[[], bool], *, expected_generation: int | None = None) -> bool:
         """后台打开并校验一个条目；互斥与代际号阻止重复启动和停止后复活。"""
-        if not self._auto_course_lock.acquire(blocking=False):
+        if not self._auto_course_lock.acquire(blocking=expected_generation is not None):
             return False
+        cancel = None
         try:
-            if self._course_controller and self._course_controller._running:
-                raise RuntimeError("已有刷课任务正在运行，请先停止当前任务")
-            item = self.course_scan.item(item_id)
-            if not item:
-                raise RuntimeError("所选课件已不在当前扫描结果中，请刷新后重试")
-            if not item.get("canAutoOpen"):
-                raise RuntimeError(str(item.get("unavailableReason") or "该课件不能自动打开"))
-            self._auto_course_generation += 1
-            generation = self._auto_course_generation
-            ws_url = self._navigate_course_target(item, generation)
-            self.course_scan.set_open_state("connected")
-            self.course_controller.preferred_ws_url = ws_url
-            self.course_controller.preferred_page_id = str(item.get("pageId") or "*")
-            if generation != self._auto_course_generation:
-                raise RuntimeError("用户已停止自动启动")
-            self.course_scan.set_open_state("starting")
-            if not start():
-                raise RuntimeError("课件已打开，但现有刷课控制器启动失败")
-            self.course_scan.set_open_state("started")
-            return True
+            with self._course_operation_lock:
+                if expected_generation is not None and expected_generation != self._auto_course_generation:
+                    return False
+                if self._course_controller and self._course_controller._running:
+                    raise RuntimeError("已有刷课任务正在运行，请先停止当前任务")
+                item = self.course_scan.item(item_id)
+                if not item:
+                    raise RuntimeError("所选课件已不在当前扫描结果中，请刷新后重试")
+                if not item.get("canAutoOpen"):
+                    raise RuntimeError(str(item.get("unavailableReason") or "该课件不能自动打开"))
+                self._auto_course_generation += 1
+                generation = self._auto_course_generation
+                cancel = self._auto_course_cancel = threading.Event()
+                self._auto_course_target = None
+                account = self.user_id
+            attempt = 0
+            while not cancel.is_set():
+                try:
+                    if self.user_id != account or not self.course_scan.item(item_id):
+                        raise ValueError("当前登录或课件列表已变化，已停止自动打开")
+                    if self._course_reservation or self.course_controller._running:
+                        raise ValueError("已有刷课任务正在运行，请先停止当前任务")
+                    ws_url = self._navigate_course_target(item, generation)
+                    with self._course_operation_lock:
+                        if cancel.is_set() or generation != self._auto_course_generation:
+                            return False
+                        if self.user_id != account or self._course_reservation or self.course_controller._running:
+                            raise ValueError("当前登录或刷课任务已变化，已停止自动打开")
+                        self.course_scan.set_open_state("connected")
+                        self.course_controller.preferred_ws_url = ws_url
+                        self.course_controller.preferred_page_id = str(item.get("pageId") or "*")
+                        self.course_scan.set_open_state("starting")
+                        if start():
+                            self.course_scan.set_open_state("started")
+                            return True
+                        self.course_controller.preferred_ws_url = None
+                        self.course_controller.preferred_page_id = ""
+                        raise RuntimeError("课件已打开，但刷课控制器启动失败")
+                except (AuthRequiredError, ValueError, ScanCancelled):
+                    raise
+                except Exception as error:
+                    if cancel.is_set():
+                        return False
+                    delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                    attempt += 1
+                    self._set_course_open_state(generation, "retrying", selected_id=item_id, error=str(error))
+                    self._log(f"课件打开失败，{delay} 秒后重试：{error}", "warn", "course")
+                    if cancel.wait(delay):
+                        return False
+            return False
         except AuthRequiredError as error:
-            self._discard_credentials()
-            self.course_scan.set_open_state("auth_required", selected_id=item_id, error=str(error))
+            with self._course_operation_lock:
+                if cancel is not None and cancel.is_set():
+                    return False
+                self._discard_credentials()
+                self.course_scan.set_open_state("auth_required", selected_id=item_id, error=str(error))
             return False
         except Exception as error:
-            if "用户已停止自动启动" in str(error):
-                self.course_scan.reset_open_state()
-                return False
-            phase = "timeout" if "超时" in str(error) else "failed"
-            self.course_scan.set_open_state(phase, selected_id=item_id, error=str(error))
+            with self._course_operation_lock:
+                if (cancel is not None and cancel.is_set()) or isinstance(error, ScanCancelled):
+                    return False
+                phase = "timeout" if "超时" in str(error) else "failed"
+                self.course_scan.set_open_state(phase, selected_id=item_id, error=str(error))
             return False
         finally:
             self._auto_course_lock.release()

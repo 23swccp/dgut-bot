@@ -1,6 +1,7 @@
 """课程/测验共用的只读弹窗策略。新增变体只扩展此表，不泛化点击按钮。"""
 
 import math
+import time
 
 DIALOG_POLICY_JS = r"""
 function courseDialogState(preferStay = false) {
@@ -76,6 +77,7 @@ DIALOG_STATE_JS = '(function(){' + DIALOG_POLICY_JS + 'return courseDialogState(
 DIALOG_READ_JS = '(function(){' + DIALOG_POLICY_JS + 'return {dialog: courseDialogState()};})()'
 DIALOG_READ_STAY_JS = '(function(){' + DIALOG_POLICY_JS + 'return {dialog: courseDialogState(true)};})()'
 AUTOMATIC_DIALOG_POLICIES = frozenset({'network', 'resume', 'ack', 'retry', 'stay'})
+DIALOG_RETRY_INTERVAL = 5.0
 
 
 def handle_dialog(evaluate, click, pause, running, attempts, *, allowed=AUTOMATIC_DIALOG_POLICIES, expected=None, prefer_stay=False):
@@ -100,9 +102,11 @@ def handle_dialog(evaluate, click, pause, running, attempts, *, allowed=AUTOMATI
     if not dialog.get('page') or not running():
         return 'unavailable', dialog
     key = (dialog['page'], dialog['type'])
-    if attempts.get(key, 0) >= 3:
-        return 'exhausted', dialog
-    attempts[key] = attempts.get(key, 0) + 1
+    now = time.monotonic()
+    last_attempt = attempts.get(key)
+    if last_attempt is not None and now - last_attempt < DIALOG_RETRY_INTERVAL:
+        return 'cooldown', dialog
+    attempts[key] = now
     if not click(x, y):
         return 'click-failed', dialog
     for _ in range(10):

@@ -110,24 +110,7 @@ def test_backend_chat_command_returns_only_safe_tool_count():
     assert "private" not in repr(result)
 
 
-def test_gui_course_start_requires_ready_ai_when_auto_answer_is_enabled():
-    from dgutbot.app import commands as backend_commands
-    from dgutbot.experimental.ulearning_ai import UlearningAiError
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(backend_commands.backend.config, "course_quiz_auto_answer", True)
-        monkeypatch.setattr(backend_commands.AI_BRIDGE, "probe", lambda *_args: (_ for _ in ()).throw(UlearningAiError("private")))
-        start = SimpleNamespace(called=False)
-        monkeypatch.setattr(backend_commands.backend, "start_course_helper", lambda **_kwargs: setattr(start, "called", True))
-        result = backend_commands.handle("start_course_helper", {})
-    assert result["ok"] is False
-    assert "当前登录会话" in result["error"]
-    assert "AI" in result["error"]
-    assert "private" not in repr(result)
-    assert start.called is False
-
-
-def test_gui_course_start_injects_ai_provider_after_probe():
+def test_gui_course_start_defers_ai_access_until_quiz():
     from dgutbot.app import commands as backend_commands
 
     observed = []
@@ -142,11 +125,11 @@ def test_gui_course_start_injects_ai_provider_after_probe():
             result = backend_commands.handle("start_course_helper", {})
             assert backend_commands.backend.config.course_quiz_auto_answer is True
     assert result == {"ok": True, "quizAutoAnswerArmed": True}
-    assert observed[0] == "probe"
+    assert "probe" not in observed
     assert observed[1]["quiz_mode"] == "ai"
-    assert observed[1]["ai_provider"].bridge is backend_commands.AI_BRIDGE
-    assert observed[1]["ai_provider"].model_id == backend_commands.backend.config.course_ai_model_id
-    assert len(observed) == 4
+    assert observed[0]["ai_provider"].bridge is backend_commands.AI_BRIDGE
+    assert observed[0]["ai_provider"].model_id == backend_commands.backend.config.course_ai_model_id
+    assert len(observed) == 2
 
 
 def test_failed_gui_course_start_preserves_auto_answer_setting():

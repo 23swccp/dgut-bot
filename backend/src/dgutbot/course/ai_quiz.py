@@ -3,19 +3,32 @@
 from __future__ import annotations
 
 import json
-from time import monotonic
 from typing import Any, Callable
 from uuid import uuid4
+
+from requests import RequestException
 
 from dgutbot.agent.protocol import AgentError
 from dgutbot.course.quiz_requests import AnswerValidator
 from dgutbot.course.yxy_quiz import QuizExecutor, QuizReader, QuizState
+from dgutbot.course.dialogs import AUTOMATIC_DIALOG_POLICIES, DIALOG_RETRY_INTERVAL
 from dgutbot.experimental.ulearning_ai import UlearningAiError
 from dgutbot.experimental.ai_router import AiReplyValidationError, AiRouter
 
 
-PAGE_RECOVERY_SECONDS = 5.0
 PROMPT_LIMIT = 28_000
+
+
+def _temporary_ai_error(error: Exception) -> bool:
+    # 路由汇总各模型的错误，只有网络、服务和额度类故障适合自动重试。
+    if isinstance(error, RequestException):
+        return True
+    return any(term in str(error).lower() for term in (
+        "the ai service request failed", "the ai model list could not be loaded",
+        "the course ai assistant list could not be loaded", "the ai service returned an empty response",
+        "the local debug browser is unavailable", "每日token数或联网搜索次数已用完",
+        "temporarily unavailable", "timed out", "timeout",
+    ))
 
 
 class AiAnswerError(AiReplyValidationError):
@@ -130,7 +143,8 @@ class UlearningAiAnswerProvider:
             "unsupported": bool(config.quiz_choice_enabled),
         }.get(question["type"], False)
 
-    def _generate(self, questions: list[dict[str, Any]], guard: Callable[[], Any]) -> dict[str, Any]:
+    def _generate(self, questions: list[dict[str, Any]], guard: Callable[[], Any],
+                  wait: Callable[[float], Any]) -> dict[str, Any]:
         merged: dict[str, Any] = {}
         router = AiRouter(self.bridge, lambda text, kind: self.emit(f"[刷课] {text}", kind))
         for batch in _batches(questions):
@@ -150,8 +164,19 @@ class UlearningAiAnswerProvider:
                     raise AiAnswerError("AI 返回了不允许的工具调用")
                 return _parse_reply(reply.text, request_id, wire_batch)
 
-            routed = router.complete(messages(), model_id=self.model_id,
-                                     validate=validate, repair=messages, guard=guard)
+            delay = 5.0
+            while True:
+                guard()
+                try:
+                    routed = router.complete(messages(), model_id=self.model_id,
+                                             validate=validate, repair=messages, guard=guard)
+                    break
+                except (UlearningAiError, RequestException) as error:
+                    if not _temporary_ai_error(error):
+                        raise
+                    self.emit(f"[刷课] {error}，{delay:g} 秒后重试。", "warn")
+                    wait(delay)
+                    delay = min(delay * 2, 300.0)
             merged.update({aliases[alias]: answer for alias, answer in routed.value.items()})
         return merged
 
@@ -159,22 +184,30 @@ class UlearningAiAnswerProvider:
         # 请求前绑定运行会话；AI 响应不能借用停止后新启动的同页任务。
         session_id = controller._session_id
         reader = QuizReader(handler)
-        initial = reader.read()
-        initial_page_id = initial.page_id if initial.present else ""
-        if not initial_page_id:
-            status = controller.status_snapshot()
-            if status.get("readOk", True):
-                initial_page_id = str((status.get("page") or {}).get("id") or "")
-        if not initial_page_id:
-            raise AgentError("QUIZ_PAGE_CHANGED", "未能确定本次测验的页面标识。")
 
         def check_session() -> None:
             if controller._stop_event.is_set() or not controller._running or controller._session_id != session_id:
                 raise AgentError("QUIZ_PAGE_CHANGED", "刷课已停止或会话已更换。")
 
+        delay = 0.25
+        while True:
+            check_session()
+            initial = reader.read()
+            status = controller.status_snapshot()
+            initial_page_id = initial.page_id if initial.present and status.get("readOk", True) else ""
+            if not initial_page_id and status.get("readOk", True):
+                initial_page_id = str((status.get("page") or {}).get("id") or "")
+            if initial_page_id:
+                break
+            if delay == 0.25:
+                self.emit("[刷课] 等待原测验页恢复，确认页面标识。", "warn")
+            controller._stop_event.wait(delay)
+            delay = min(delay * 2, 5.0)
+
         def session_guard() -> QuizState:
-            deadline = None
-            dismissed = 0
+            recovering = False
+            delay = 0.25
+            dialog_signature = ""
             while True:
                 check_session()
                 status = controller.status_snapshot()
@@ -183,17 +216,29 @@ class UlearningAiAnswerProvider:
                 check_session()
                 if any(value and value != initial_page_id for value in (page_id, state.page_id)):
                     raise AgentError("QUIZ_PAGE_CHANGED", "测验已切换页面，已放弃本页答题。")
+                if (page_id == initial_page_id and not status.get("quizLoading", True)
+                        and (status.get("quizUnfinished") == 0 or
+                             (status.get("quizUnfinished") == -1 and (status.get("state") or {}).get("recordComplete")))
+                        and status.get("quizStartPending") is False
+                        and not reader.questions(state) and not state.start_required):
+                    raise AgentError("QUIZ_PAGE_CHANGED", "测验已完成或题目已移除，已放弃原答案。")
                 if page_id and state.page_id and state.present:
                     if state.modal:
                         signature = state.modal.get("signature")
-                        if (dismissed >= 3 or not config.auto_dismiss_dialog or not signature
+                        if (not config.auto_dismiss_dialog or not signature
                                 or state.modal.get("page") != initial_page_id
-                                or not controller._handle_classified_dialog(expected=signature, quiz_session=session_id)):
+                                or state.modal.get("policy") not in AUTOMATIC_DIALOG_POLICIES):
                             raise AgentError("QUIZ_PAGE_CHANGED", "测验弹窗需要手动处理。")
-                        dismissed += 1
+                        if controller._handle_classified_dialog(expected=signature, quiz_session=session_id):
+                            dialog_signature = ""
+                            continue
+                        if dialog_signature != signature:
+                            dialog_signature = signature
+                            self.emit("[刷课] 测验弹窗尚未关闭，稍后重试。", "warn")
+                        controller._stop_event.wait(DIALOG_RETRY_INTERVAL)
                         continue
                     if state.questions or state.start_required:
-                        if deadline is not None:
+                        if recovering:
                             self.emit("[刷课] 已重新读取原测验页。", "info")
                         return state
                     reason = "题目列表为空"
@@ -203,13 +248,11 @@ class UlearningAiAnswerProvider:
                               f"测验页面标识存在={bool(state.page_id)}，"
                               f"测验读取情况={state.read_error or ('正常' if state.present else '未识别测验区域')}，"
                               f"浏览器连接={status.get('connected', '未知')}")
-                if deadline is None:
-                    deadline = monotonic() + PAGE_RECOVERY_SECONDS
+                if not recovering:
+                    recovering = True
                     self.emit(f"[刷课] {reason}，等待原测验页恢复。", "warn")
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise AgentError("QUIZ_PAGE_CHANGED", f"等待测验页恢复超时：{reason}。")
-                controller._stop_event.wait(min(0.25, remaining))
+                controller._stop_event.wait(delay)
+                delay = min(delay * 2, 5.0)
 
         initial = session_guard()
         if initial.start_required:
@@ -239,7 +282,7 @@ class UlearningAiAnswerProvider:
         if any(question["type"] == "unsupported" for question in eligible):
             return {"state": "failed", "reason": "存在 AI 暂不支持的题型"}
         try:
-            answers = self._generate(eligible, guard)
+            answers = self._generate(eligible, guard, controller._stop_event.wait)
         except UlearningAiError as error:
             return {"state": "failed", "reason": str(error)}
         self.emit(f"[刷课] AI 答案格式校验通过，共 {len(answers)} 题。", "success")

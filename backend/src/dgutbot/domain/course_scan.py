@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 
 CACHE_SECONDS = 300
+RETRY_DELAYS = (1, 3, 30, 60, 180)
 TREE_KEYS = ("chapters", "chapterList", "sections", "sectionList", "pages", "pageList", "children", "nodes", "items", "list", "result", "data", "content", "records")
 TITLE_KEYS = ("name", "title", "pageName", "nodeName", "resourceName", "coursewareName", "currentUnit", "currentActivity")
 URL_KEYS = ("url", "href", "learnUrl", "learningUrl", "coursewareUrl", "pageUrl")
@@ -289,7 +290,8 @@ class CourseScanService:
     def _empty() -> dict[str, Any]:
         return {"state": "idle", "loggedIn": False, "scannedCourses": 0, "totalCourses": 0,
                 "unfinishedCount": 0, "groups": [], "failures": [], "cachedAt": "", "fromCache": False,
-                "error": "", "openPhase": "idle", "openError": "", "selectedId": ""}
+                "error": "", "openPhase": "idle", "openError": "", "selectedId": "",
+                "retryDelaySeconds": 0, "retryAttempt": 0}
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -355,21 +357,41 @@ class CourseScanService:
         with self._lock:
             self._cancel.set()
             if self._snapshot["state"] == "scanning":
-                self._snapshot["state"] = "cancelled"
+                self._snapshot.update(state="cancelled", retryDelaySeconds=0)
         return self.snapshot()
 
     def _run(self, courses: list[Any], cancel: threading.Event, context: object) -> None:
         started = time.monotonic()
-        jobs: Queue[Any] = Queue()
-        for course in courses:
-            jobs.put(course)
+        pending = courses
+        retry = 0
         try:
-            # 每个 worker 领取下一门课程，整个批次只创建最多 max_workers 个连接。
-            with ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="course-directory") as pool:
-                futures = [pool.submit(self._worker, jobs, cancel, context)
-                           for _ in range(min(self._max_workers, len(courses)))]
-                for future in futures:
-                    future.result()
+            while pending and not cancel.is_set():
+                jobs: Queue[Any] = Queue()
+                for course in pending:
+                    jobs.put(course)
+                # 每轮复用有限连接，失败课程等待期间不占用 worker。
+                with ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="course-directory") as pool:
+                    futures = [pool.submit(self._worker, jobs, cancel, context, retry > 0)
+                               for _ in range(min(self._max_workers, len(pending)))]
+                    for future in futures:
+                        future.result()
+                with self._lock:
+                    if cancel.is_set() or context != self._cache_context():
+                        break
+                    failed_ids = {entry["courseId"] for entry in self._snapshot["failures"]}
+                    pending = [course for course in courses if str(course.id) in failed_ids]
+                    if not pending:
+                        break
+                    delay = RETRY_DELAYS[min(retry, len(RETRY_DELAYS) - 1)]
+                    retry += 1
+                    self._snapshot.update(retryDelaySeconds=delay, retryAttempt=retry)
+                self._log(f"{len(pending)} 门课程目录将在 {delay} 秒后自动补扫", "warn")
+                if cancel.wait(delay):
+                    break
+                with self._lock:
+                    if cancel.is_set() or context != self._cache_context():
+                        return
+                    self._snapshot.update(retryDelaySeconds=0)
         except Exception as error:
             with self._lock:
                 if not cancel.is_set() and context == self._cache_context():
@@ -389,7 +411,7 @@ class CourseScanService:
             count = self._snapshot["unfinishedCount"]
         self._log(f"课件目录扫描完成：发现 {count} 个未完成课件，{failed} 门课程失败，用时 {time.monotonic() - started:.1f} 秒", "info")
 
-    def _worker(self, jobs: Queue[Any], cancel: threading.Event, context: object) -> None:
+    def _worker(self, jobs: Queue[Any], cancel: threading.Event, context: object, retry: bool = False) -> None:
         session = self._directory_session(cancel) if self._directory_session else nullcontext(self._directory)
         with session as directory:
             while not cancel.is_set() and context == self._cache_context():
@@ -411,6 +433,7 @@ class CourseScanService:
                     if cancel.is_set() or context != self._cache_context():
                         return
                     key = str(course.id)
+                    self._snapshot["failures"] = [entry for entry in self._snapshot["failures"] if entry["courseId"] != key]
                     if items is not None:
                         self._results[key] = items
                         self._cache[key] = (time.monotonic(), items)
@@ -418,7 +441,8 @@ class CourseScanService:
                         self._results.pop(key, None)
                         self._cache.pop(key, None)
                         self._snapshot["failures"].append(failure)
-                    self._snapshot["scannedCourses"] += 1
+                    if not retry:
+                        self._snapshot["scannedCourses"] += 1
                     if auth_failed:
                         cancel.set()
                         self._cache.clear()

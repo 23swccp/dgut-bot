@@ -454,8 +454,14 @@ class Lab:
             result = self.commands.handle("start_course_helper", {})
             check(result["ok"], result)
             controller = self.commands.backend.course_controller
-            status = wait_until(controller.status_snapshot, lambda s: s["completed"] or not s["running"], timeout=60)
-            check(not status["completed"] if case == "ai_unavailable" else status["completed"], status)
+            if case == "ai_unavailable":
+                wait_until(lambda: len(calls), lambda count: count >= 2, timeout=60)
+                status = controller.status_snapshot()
+                check(status["running"] and not status["completed"] and controller._quiz_busy, status)
+                controller.stop()
+            else:
+                status = wait_until(controller.status_snapshot, lambda s: s["completed"] or not s["running"], timeout=60)
+                check(status["completed"], status)
             wait_until(lambda: controller._quiz_busy, lambda busy: not busy)
         browser_result = self.evaluate("window.labSnapshot()")
         if case == "ai_unavailable":

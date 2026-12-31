@@ -103,9 +103,14 @@ def test_one_course_failure_continues_and_error_is_redacted():
         return {"pages": [lesson()]}
     service = CourseScanService(lambda: courses, directory, lambda: True, lambda value: str(value).replace("secret", "[已隐藏]"))
     service.start()
-    result = wait_done(service)
-    assert result["state"] == "completed" and result["unfinishedCount"] == 1
-    assert result["failures"][0]["reason"] == "Authorization: [已隐藏]"
+    try:
+        result = wait_progress(service, 2)
+        assert result["state"] == "scanning" and result["unfinishedCount"] == 1
+        assert result["failures"][0]["reason"] == "Authorization: [已隐藏]"
+    finally:
+        assert service.cancel()["retryDelaySeconds"] == 0
+        service._thread.join(2)
+        assert not service._thread.is_alive()
 
 
 def test_auth_failure_stops_with_explicit_state():
@@ -160,7 +165,8 @@ def test_fast_course_is_openable_before_slow_course_finishes():
     assert state["openPhase"] == "started" and state["selectedId"] == item["id"]
 
 
-def test_only_failed_courses_are_retried_within_cache_lifetime():
+def test_only_failed_courses_are_retried_automatically(monkeypatch):
+    monkeypatch.setattr("dgutbot.domain.course_scan.RETRY_DELAYS", (0.01,))
     calls = []
     def directory(course):
         calls.append(course.id)
@@ -169,11 +175,11 @@ def test_only_failed_courses_are_retried_within_cache_lifetime():
         return {"pages": [lesson(pageId=str(course.id))]}
     service = CourseScanService(lambda: [Course(1, "正常"), Course(2, "失败")], directory, lambda: True, str)
     service.start()
-    assert len(wait_done(service)["failures"]) == 1
-    service.start()
     state = wait_done(service)
     assert sorted(calls) == [1, 2, 2]
-    assert state["failures"] == [] and state["unfinishedCount"] == 2 and state["fromCache"]
+    assert state["failures"] == [] and state["unfinishedCount"] == 2
+    assert state["scannedCourses"] == 2 and state["retryAttempt"] == 1
+    assert state["retryDelaySeconds"] == 0
 
 
 def test_expiration_is_per_course_and_removed_courses_leave_cache():
@@ -521,13 +527,12 @@ def test_auto_open_restores_javascript_readable_learn_course_token_before_naviga
         temporary.cleanup()
 
 
-def test_timeout_can_retry_selected_item():
+def test_timeout_automatically_retries_selected_item(monkeypatch):
+    monkeypatch.setattr("dgutbot.domain.yxy_backend.RETRY_DELAYS", (0.01,))
     temporary, backend, item, _controller = backend_with_scanned_item()
     try:
         starts = []
         with patch.object(backend, "_navigate_course_target", side_effect=[RuntimeError("课件页面加载超时"), "ws://selected"]):
-            assert not backend.auto_open_course(item["id"], lambda: starts.append(1) or True)
-            assert backend.course_scan_status()["openPhase"] == "timeout"
             assert backend.auto_open_course(item["id"], lambda: starts.append(1) or True)
         assert starts == [1]
     finally:
@@ -548,4 +553,129 @@ def test_stop_during_open_prevents_late_automatic_start():
         assert backend.course_scan_status()["selectedId"] == ""
         assert backend.course_scan_status()["openError"] == ""
     finally:
+        temporary.cleanup()
+
+
+def test_controller_start_retries_same_selection_after_transient_failure():
+    temporary, backend, item, controller = backend_with_scanned_item()
+    try:
+        start = Mock(side_effect=[False, True])
+        with patch.object(backend, "_navigate_course_target", return_value="ws://selected") as navigate, \
+                patch("dgutbot.domain.yxy_backend.RETRY_DELAYS", (0,)):
+            assert backend.auto_open_course(item["id"], start)
+        assert start.call_count == navigate.call_count == 2
+        assert navigate.call_args_list[0] == navigate.call_args_list[1]
+        assert controller.preferred_ws_url == "ws://selected"
+        assert backend.course_scan_status()["openPhase"] == "started"
+    finally:
+        temporary.cleanup()
+
+
+def test_stop_cancels_open_retry_without_starting():
+    temporary, backend, item, _controller = backend_with_scanned_item()
+    failed = threading.Event()
+    starts = []
+    def navigate(*_args):
+        failed.set()
+        raise RuntimeError("加载超时")
+    try:
+        with patch.object(backend, "_navigate_course_target", side_effect=navigate) as navigation:
+            worker = threading.Thread(target=lambda: backend.auto_open_course(item["id"], lambda: starts.append(1) or True))
+            worker.start()
+            assert failed.wait(2)
+            deadline = time.monotonic() + 2
+            while backend.course_scan_status()["openPhase"] != "retrying" and time.monotonic() < deadline:
+                time.sleep(.005)
+            backend.stop_course_helper()
+            worker.join(2)
+            assert not worker.is_alive()
+            assert navigation.call_count == 1 and not starts
+            assert backend.course_scan_status()["openPhase"] == "idle"
+    finally:
+        temporary.cleanup()
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_open_never_navigates_an_unrelated_course_tab(lost_reply):
+    temporary, backend, item, _controller = backend_with_scanned_item()
+    class FakeWs:
+        def __init__(self): self.last = {}
+        def settimeout(self, _timeout): pass
+        def send(self, raw):
+            import json
+            self.last = json.loads(raw)
+        def recv(self):
+            import json
+            state = {"ready": True, "url": item["url"], "courseId": item["courseId"], "classId": item["classId"], "pageId": item["pageId"]}
+            value = {"result": {"value": state}} if self.last["method"] == "Runtime.evaluate" else {}
+            return json.dumps({"id": self.last["id"], "result": value})
+        def close(self): pass
+    try:
+        backend.api._list_targets = Mock(return_value=[{
+            "type": "page", "url": "https://ua.dgut.edu.cn/learnCourse?courseId=other",
+            "webSocketDebuggerUrl": "ws://other",
+        }])
+        response = Mock()
+        response.json.return_value = {"webSocketDebuggerUrl": "ws://new"}
+        if lost_reply:
+            import requests
+            response.raise_for_status.side_effect = requests.Timeout()
+            backend.api._list_targets.side_effect = [backend.api._list_targets.return_value, [
+                {"type": "page", "url": item["url"], "webSocketDebuggerUrl": "ws://new"},
+            ]]
+        with patch("dgutbot.domain.yxy_backend.requests.put", return_value=response) as create_tab, \
+                patch("dgutbot.domain.yxy_backend.create_connection", return_value=FakeWs()) as connect:
+            assert backend._navigate_course_target(item, backend._auto_course_generation) == "ws://new"
+        create_tab.assert_called_once()
+        assert connect.call_args.args[0] == "ws://new"
+    finally:
+        temporary.cleanup()
+
+
+def test_retry_does_not_navigate_a_tab_changed_by_user():
+    temporary, backend, item, _controller = backend_with_scanned_item()
+    try:
+        backend._auto_course_target = "ws://selected"
+        backend.api._list_targets = Mock(return_value=[{
+            "type": "page", "url": "https://example.org/", "webSocketDebuggerUrl": "ws://selected",
+        }])
+        with patch("dgutbot.domain.yxy_backend.create_connection") as connect, \
+                patch("dgutbot.domain.yxy_backend.requests.put") as create_tab:
+            with pytest.raises(ValueError, match="已切换"):
+                backend._navigate_course_target(item, backend._auto_course_generation)
+        connect.assert_not_called()
+        create_tab.assert_not_called()
+    finally:
+        temporary.cleanup()
+
+
+def test_new_open_after_stop_waits_for_old_worker_without_losing_selection():
+    temporary, backend, item, _controller = backend_with_scanned_item()
+    entered, release = threading.Event(), threading.Event()
+    starts = []
+    def navigate(_item, _generation):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(2)
+            raise RuntimeError("旧请求已停止")
+        return "ws://new"
+    try:
+        with patch.object(backend, "_navigate_course_target", side_effect=navigate):
+            old = threading.Thread(target=lambda: backend.auto_open_course(item["id"], lambda: starts.append("old") or True))
+            old.start()
+            assert entered.wait(2)
+            backend.stop_course_helper()
+            generation = backend._auto_course_generation
+            backend.course_scan.set_open_state("opening", selected_id=item["id"])
+            new = threading.Thread(target=lambda: backend.auto_open_course(
+                item["id"], lambda: starts.append("new") or True, expected_generation=generation,
+            ))
+            new.start()
+            release.set()
+            old.join(2)
+            new.join(2)
+            assert not old.is_alive() and not new.is_alive()
+            assert starts == ["new"] and backend.course_scan_status()["openPhase"] == "started"
+    finally:
+        release.set()
         temporary.cleanup()

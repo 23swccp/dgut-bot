@@ -64,7 +64,9 @@ export function CourseLearningPanel({
 
   const resultCount = groups.reduce((total, group) => total + group.items.length, 0);
   const totalLabel = `${groups.length} 门课程 · ${resultCount} 章`;
-  const scanLabel = scan.stopping ? "正在取消扫描…" : `扫描中 · ${scan.scannedCourses} / ${scan.totalCourses} 门`;
+  const scanLabel = scan.stopping ? "正在取消扫描…" : scan.retryDelaySeconds
+    ? `自动补扫 ${scan.failures.length} 门 · 本轮间隔 ${scan.retryDelaySeconds} 秒`
+    : `扫描中 · ${scan.scannedCourses} / ${scan.totalCourses} 门`;
   const runningStatus = status?.running || (scan.openPhase === "started" && status?.completed) ? status : null;
   const taskError = scan.openError || runningStatus?.resourceError?.message;
   const taskLabel = runningStatus
@@ -94,8 +96,8 @@ export function CourseLearningPanel({
           <span>刷完课要停够时长哦~不然老师会看出来的</span>
         </div>
         <div className="learning-scan-actions">
-          <button type="button" disabled={active || exiting || scanning} onClick={onStartCurrent}>开始刷当前页面</button>
-          <button type="button" disabled={active || exiting || scanning} onClick={onRedoQuiz}>重做当前测验并开始</button>
+          <button type="button" disabled={active || exiting || (scanning && !scan.retryAttempt)} onClick={onStartCurrent}>开始刷当前页面</button>
+          <button type="button" disabled={active || exiting || (scanning && !scan.retryAttempt)} onClick={onRedoQuiz}>重做当前测验并开始</button>
           {needsLogin ? <button type="button" onClick={onOpenLogin}>打开优学院登录页</button> : scanning ? <>
             <span role="status">{scanLabel}</span>
             <button type="button" disabled={scan.stopping} onClick={onCancelScan}>取消扫描</button>

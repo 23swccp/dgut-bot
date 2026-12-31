@@ -14,6 +14,7 @@ describe("course scan view", () => {
     expect(isLearningActive("started", true)).toBe(true);
     expect(isLearningActive("started", undefined)).toBe(true);
     expect(isLearningActive("starting", false)).toBe(true);
+    expect(isLearningActive("retrying", false)).toBe(true);
     expect(isLearningActive("idle", false)).toBe(false);
   });
 
@@ -23,6 +24,7 @@ describe("course scan view", () => {
     expect(openPhaseLabel("started")).toBe("刷课已启动");
     expect(openPhaseLabel("failed")).toBe("打开失败");
     expect(openPhaseLabel("timeout")).toBe("页面加载超时");
+    expect(openPhaseLabel("retrying")).toBe("打开失败，正在等待自动重试");
   });
 
   it("formats chapter time and continues chapters with study time even at 0 percent", () => {

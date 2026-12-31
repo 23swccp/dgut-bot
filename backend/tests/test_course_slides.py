@@ -150,13 +150,17 @@ class SlideTests(unittest.TestCase):
             self.assertEqual(c._advance_slide_document({'id':'frame'},slide(3))['state'],expected)
         c.action_executor.execute_click.assert_not_called()
 
-    def test_failed_click_verification_is_bounded_and_not_completed(self):
+    def test_failed_click_verification_retries_after_cooldown_without_completion(self):
         c=self.controller()
         c._cdp_eval=Mock(return_value={'result':{'value':slide()}})
         c._advance_slide_document({'id':'frame'},slide())
-        for _ in range(5):
-            self.assertEqual(c._advance_slide_document({'id':'frame'},slide())['state'],'slides-wait')
-        self.assertEqual(c.action_executor.execute_click.call_count,3)
+        with patch('dgutbot.course.yxy_course.time.monotonic') as clock:
+            for attempt in range(5):
+                clock.return_value = 100 + attempt * 10
+                self.assertEqual(c._advance_slide_document({'id':'frame'},slide())['state'],'slides-wait')
+                self.assertEqual(c.action_executor.execute_click.call_count,attempt + 1)
+                self.assertEqual(c._advance_slide_document({'id':'frame'},slide())['state'],'slides-wait')
+                self.assertEqual(c.action_executor.execute_click.call_count,attempt + 1)
         self.assertFalse(c._slide_progress[('page-1','fixture')]['completed'])
 
     def test_loading_or_missing_button_never_completes(self):

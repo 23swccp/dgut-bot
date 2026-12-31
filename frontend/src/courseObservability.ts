@@ -31,7 +31,7 @@ export type CourseStatus = {
   playbackRate?: number;
   lastProgressTime?: string;
   retryCount?: number;
-  maxRetries?: number;
+  maxRetries?: number | null;
   stalled?: boolean;
   stallReason?: string;
   resourceError?: { code: string; message: string; current: number; total: number } | null;

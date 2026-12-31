@@ -15,11 +15,12 @@ export type CourseScanStatus = {
   loggedIn: boolean; scannedCourses: number; totalCourses: number; unfinishedCount: number;
   groups: LessonGroup[]; failures: { courseId: string; courseName: string; reason: string }[];
   cachedAt: string; fromCache: boolean; stopping?: boolean; error: string; openPhase: string; openError: string; selectedId: string;
+  retryDelaySeconds?: number; retryAttempt?: number;
 };
 
 export function isLearningActive(openPhase: string, running: boolean | undefined): boolean {
   return running === true
-    || ["opening", "waiting_page", "validating", "connected", "starting"].includes(openPhase)
+    || ["opening", "waiting_page", "validating", "connected", "starting", "retrying"].includes(openPhase)
     || (openPhase === "started" && running === undefined);
 }
 
@@ -42,6 +43,7 @@ export function openPhaseLabel(phase: string): string {
   return ({
     opening: "正在打开课件", waiting_page: "等待页面加载", validating: "正在校验课件",
     connected: "已连接课件", starting: "正在启动", started: "刷课已启动",
+    retrying: "打开失败，正在等待自动重试",
     failed: "打开失败", timeout: "页面加载超时", auth_required: "登录已失效",
   } as Record<string, string>)[phase] || "";
 }

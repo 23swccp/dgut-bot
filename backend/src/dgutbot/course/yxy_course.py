@@ -455,7 +455,12 @@ INJECT_JS = r"""
         state.hasPlayed = false;
       }
     });
-    listen(video, 'loadedmetadata', function() { syncVideoSequence('loadedmetadata'); });
+    listen(video, 'loadedmetadata', function() {
+      if (progress.resume && progress.resume.source === video.currentSrc &&
+          progress.resume.time < video.duration) video.currentTime = progress.resume.time;
+      progress.resume = null;
+      syncVideoSequence('loadedmetadata');
+    });
     listen(video, 'canplay', function() { syncVideoSequence('canplay'); });
     listen(video, 'play', function() {
       const state = videoProgress.get(video);
@@ -842,7 +847,7 @@ INJECT_JS = r"""
     get_navigation_target: getNavigationTarget,
     get_page_state: pageState,
     get_status: statusSnapshot,
-    recover: function() {
+    recover: function(reloadMedia) {
       if (currentVideo && currentVideo.readyState < 3 && videoSpeed > 2) {
         videoSpeed = Math.max(2, videoSpeed / 2);
         log('检测到持续缓冲，恢复倍速自动降为 ' + videoSpeed + 'x');
@@ -850,8 +855,10 @@ INJECT_JS = r"""
       if (currentVideo && !currentVideo.ended) {
         const resumeAt = Number(currentVideo.currentTime || 0);
         currentVideo.pause();
-        if (Number.isFinite(currentVideo.duration) && resumeAt < currentVideo.duration - 0.2) {
-          currentVideo.currentTime = Math.min(currentVideo.duration - 0.1, resumeAt + 0.1);
+        if (reloadMedia && !currentVideo.srcObject && !currentVideo.currentSrc.startsWith('blob:')) {
+          const progress = videoProgress.get(currentVideo);
+          if (progress && resumeAt > 0) progress.resume = {source: currentVideo.currentSrc, time: resumeAt};
+          currentVideo.load();
         }
       }
       syncVideoSequence('recovery');
@@ -1530,6 +1537,7 @@ class CourseController:
         self.emit = emit
         self._event_emitter = emit_event
         self.ws_url: str | None = None
+        self._course_identity = ""
         self.preferred_ws_url: str | None = None
         self.preferred_page_id: str = ""
         self.ws = None
@@ -1555,12 +1563,14 @@ class CourseController:
         self._iframe_sessions: dict[str, str] = {}
         self._active_config: CourseConfig | None = None
         self._quiz_busy = False
+        self._manual_quiz_session = None
         self._quiz_gate_lock = threading.Lock()
         self._quiz_start_attempts: set[str] = set()
-        self._dialog_attempts: dict[tuple[str, str], int] = {}
+        self._dialog_attempts: dict[tuple[str, str], float] = {}
         self._dialog_warnings: set[tuple[str, str]] = set()
+        self._resource_retry: dict[tuple[str, str], tuple[int, float]] = {}
         self._slide_progress: dict[tuple[str, str], dict] = {}
-        self._slide_attempts: dict[tuple[str, str, int], int] = {}
+        self._slide_attempts: dict[tuple[str, str, int], float] = {}
         self._agent_answer_provider = None
         self._ai_answer_provider = None
         self._connection_lost = threading.Event()
@@ -1681,10 +1691,19 @@ class CourseController:
             return False
         self._running = True
         self._stop_event.clear()
-        self._recv_thread = threading.Thread(target=self._recv_loop, name="course-cdp-recv", daemon=True)
-        self._recv_thread.start()
         self._event_thread = threading.Thread(target=self._event_loop, name="course-event-worker", daemon=True)
         self._event_thread.start()
+        try:
+            self._enable_cdp()
+        except Exception as error:
+            self.emit(f"[刷课] 初始化 CDP 失败：{error}", "warn")
+            self.stop()
+            return False
+        return True
+
+    def _enable_cdp(self) -> None:
+        self._recv_thread = threading.Thread(target=self._recv_loop, name="course-cdp-recv", daemon=True)
+        self._recv_thread.start()
         self._send("Runtime.enable")
         self._send("Page.enable")
         # 仅在 CDP 中模拟焦点/活动页，不会调用 Page.bringToFront 或切换
@@ -1695,7 +1714,6 @@ class CourseController:
             "Target.setAutoAttach",
             {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
         )
-        return True
 
     def _next_id(self) -> int:
         with self._lock:
@@ -1762,12 +1780,13 @@ class CourseController:
             return None
 
     def _recv_loop(self) -> None:
+        ws = self.ws
         try:
-            while self._running:
+            while self._running and self.ws is ws:
                 try:
-                    raw = self.ws.recv()
-                    if not raw:
-                        continue
+                    raw = ws.recv()
+                    if not raw or self.ws is not ws:
+                        break
                     message = json.loads(raw)
                 except WebSocketTimeoutException:
                     continue
@@ -1783,7 +1802,7 @@ class CourseController:
                 elif method == "Target.attachedToTarget":
                     self._on_target_attached(message.get("params", {}))
         finally:
-            if self._running:
+            if self._running and self.ws is ws:
                 self._connection_lost.set()
 
     def _on_console(self, params: dict) -> None:
@@ -2101,6 +2120,8 @@ class CourseController:
         task_names = {"video": "视频", "document": "文档", "quiz": "测验", "network": "网络提示", "dialog": "页面提示", "navigation": "翻页", "record": "翻页"}
         completed = self.state_machine.state == CourseState.COMPLETED or self._course_completed_emitted
         task = "完成" if completed else "恢复" if self._stall_active else task_names.get(plan.active_kind, "等待")
+        if self._running and self._manual_quiz_session == self._session_id:
+            task = "等待人工处理测验"
         resource_error = next((item for item in snapshot.get('slideDocuments', []) if item.get('error')), None)
         if resource_error:
             task = '课件错误（等待资源恢复）'
@@ -2132,7 +2153,7 @@ class CourseController:
             "playbackRate": float(active_video.get("rate") or (self._active_config.playback_rate if self._active_config else 1)),
             "lastProgressTime": self._last_progress_wall_time,
             "retryCount": self._watchdog_recoveries,
-            "maxRetries": 3,
+            "maxRetries": None,
             "stalled": self._stall_active,
             "stallReason": self._stall_reason,
         })
@@ -2194,16 +2215,17 @@ class CourseController:
     def _begin_recovery(self, reason: str, attempt: int, state: dict[str, Any] | None = None) -> None:
         if self.state_machine.state == CourseState.COMPLETED or self._course_completed_emitted:
             return
-        attempt = max(1, min(3, attempt))
-        if not self._stall_active:
+        attempt = max(1, attempt)
+        if not self._stall_active or (reason in {"cdp", "status-read"} and self._stall_reason != reason):
             self._stall_active = True
             self._stall_reason = reason
             self._stall_page_key = self._state_key(state)
-            message = "视频未推进" if reason == "video" else "翻页未生效" if reason == "navigation" else "页面状态未推进"
+            message = {"video": "视频未推进", "navigation": "翻页未生效", "cdp": "课件连接中断",
+                       "status-read": "页面读取失败"}.get(reason, "页面状态未推进")
             self._emit_event(
                 "STALL_DETECTED", "warning", "recovery",
-                f"{message}，正在恢复（{attempt}/3）", state=state,
-                data={"reason": reason, "attempt": attempt, "maxAttempts": 3},
+                f"{message}，正在恢复（第 {attempt} 次）", state=state,
+                data={"reason": reason, "attempt": attempt},
             )
         self._watchdog_recoveries = max(self._watchdog_recoveries, attempt)
         if attempt <= self._last_recovery_event_attempt:
@@ -2211,8 +2233,8 @@ class CourseController:
         self._last_recovery_event_attempt = attempt
         self._emit_event(
             "RECOVERY_STARTED", "warning", "recovery",
-            f"开始恢复（{attempt}/3）", state=state,
-            data={"reason": reason, "attempt": attempt, "maxAttempts": 3},
+            f"开始恢复（第 {attempt} 次）", state=state,
+            data={"reason": reason, "attempt": attempt},
         )
 
     def _finish_recovery(self, state: dict[str, Any] | None = None) -> None:
@@ -2240,15 +2262,11 @@ class CourseController:
         state = status.get("state") if isinstance(status.get("state"), dict) else {}
         return self._state_key(state) != self._stall_page_key
 
-    def _pause_after_recovery_failure(self) -> None:
-        """重试耗尽后停止所有自动动作，同时保留 CDP 连接供前端读取最终状态。"""
-        self.state_machine.pause()
-        self._stop_event.set()
-        self.eval_js(
-            "(function(){if(window.__yxy_controller)window.__yxy_controller.cleanup();"
-            "document.querySelectorAll('video').forEach(function(v){v.pause();});return true;})()",
-            timeout=5.0,
-        )
+    @staticmethod
+    def _retry_delay(attempts: int, initial: float = 5.0) -> float:
+        if attempts < 3:
+            return initial
+        return max(initial, (30.0, 60.0, 180.0)[min(attempts - 3, 2)])
 
     @staticmethod
     def _progress_signature(status: dict[str, Any]) -> str:
@@ -2261,7 +2279,6 @@ class CourseController:
                         "index": video.get("index"),
                         "time": int(float(video.get("currentTime") or 0)),
                         "ended": bool(video.get("ended")),
-                        "ready": video.get("readyState"),
                     }
                 )
         return json.dumps(
@@ -2279,35 +2296,53 @@ class CourseController:
             sort_keys=True,
         )
 
+    def _read_course_identity(self) -> str:
+        return self.eval_js("""(() => {
+            const u = new URL(location.href);
+            return JSON.stringify([u.origin, u.pathname, u.searchParams.get('courseId'),
+                                   u.searchParams.get('classId')]);
+        })()""", timeout=5.0) or ""
+
+    def _restore_script(self) -> bool:
+        session = self._session_id
+        if self._read_course_identity() != self._course_identity or not self._course_identity:
+            return False
+        return bool(self._running and not self._stop_event.is_set() and session == self._session_id
+                    and self._active_config and self.inject_main_script(self._active_config))
+
     def _reconnect_cdp(self) -> bool:
-        ws_url = self.find_course_tab()
-        if not ws_url:
+        # 原 WebSocket 地址包含标签页 ID，不能用列表里的第一个课件代替。
+        session = self._session_id
+        if not self.ws_url:
             return False
         try:
-            replacement = create_connection(ws_url, timeout=10, enable_multithread=True)
+            replacement = create_connection(self.ws_url, timeout=10, enable_multithread=True)
         except Exception:
             return False
-        old_ws = self.ws
-        self._session_token = uuid.uuid4().hex
-        self.ws_url = ws_url
-        self.ws = replacement
-        with self._lock:
-            self._responses.clear()
+        with self._lifecycle_lock:
+            if not self._running or self._stop_event.is_set() or self._session_id != session:
+                replacement.close()
+                return False
+            old_ws, self.ws = self.ws, replacement
+            self._session_token = uuid.uuid4().hex
+            self._iframe_sessions.clear()
+            with self._lock:
+                self._responses.clear()
         try:
             if old_ws is not None:
                 old_ws.close()
-        except Exception:
-            pass
-        self._connection_lost.clear()
-        self._recv_thread = threading.Thread(target=self._recv_loop, name="course-cdp-recv", daemon=True)
-        self._recv_thread.start()
-        self._send("Runtime.enable")
-        self._send("Page.enable")
-        self._send("Emulation.setFocusEmulationEnabled", {"enabled": True})
-        self._send("Target.setDiscoverTargets", {"discover": True})
-        self._send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
-        config = self._active_config
-        return bool(config and self.inject_main_script(config))
+            if not self._running or self._stop_event.is_set() or self.ws is not replacement:
+                return False
+            self._connection_lost.clear()
+            self._enable_cdp()
+            if self._restore_script() and not self._connection_lost.is_set():
+                return True
+        except Exception as error:
+            self.emit(f"[刷课] CDP 恢复失败：{error}", "warn")
+        if session == self._session_id and self._running:
+            self._connection_lost.set()
+            replacement.close()
+        return False
 
     def _recover_stall(self, status: dict[str, Any]) -> None:
         if any(item.get('error') for item in status.get('slideDocuments', [])):
@@ -2325,7 +2360,9 @@ class CourseController:
         if status.get("dialog") and target:
             self.action_executor.execute_click(float(target.get("x", -1)), float(target.get("y", -1)))
             return
-        self.eval_js("window.__yxy_controller && window.__yxy_controller.recover()", timeout=5.0)
+        reload_media = self._watchdog_recoveries >= 3 and not status.get("dialogState")
+        self.eval_js("window.__yxy_controller && window.__yxy_controller.recover("
+                     + ("true" if reload_media else "false") + ")", timeout=5.0)
         videos = status.get("videos") if isinstance(status.get("videos"), list) else []
         if videos and all(isinstance(video, dict) and video.get("ended") for video in videos):
             key = f"page-{state.get('page', '')}"
@@ -2359,12 +2396,12 @@ class CourseController:
                              state=(self._last_status or {}).get("state"),
                              data={"kind": dialog['type'], "policy": dialog['policy']})
             return True
-        if dialog and outcome not in {"absent", "changed", "stopped"}:
+        if dialog and outcome not in {"absent", "changed", "stopped", "cooldown"}:
             key = (dialog.get("signature", ""), outcome)
             if key not in self._dialog_warnings:
                 self._dialog_warnings.add(key)
                 reason = {"blocked": "暂无已验证动作", "unavailable": "按钮不可用或被遮挡",
-                          "exhausted": "已达本页三次尝试上限", "click-failed": "点击失败",
+                          "click-failed": "点击失败",
                           "unverified": "点击后尚未确认关闭"}.get(outcome, outcome)
                 self._emit_event("DIALOG_UNRESOLVED", "warn", "content",
                                  f"{dialog['title']}：{reason}", state=(self._last_status or {}).get("state"),
@@ -2373,65 +2410,56 @@ class CourseController:
         return False
 
     def _handle_network_dialog(self) -> bool:
-        """兼容原入口，所有提示统一使用共享策略与重试预算。"""
+        """兼容原入口，所有提示统一使用共享策略与重试间隔。"""
         return self._handle_classified_dialog()
 
     def _watchdog_loop(self) -> None:
         self.emit("[刷课] 页面状态与停滞看门狗已启动。", "info")
-        connection_warning = False
+        session = self._session_id
         connection_attempts = 0
-        while self._running and not self._stop_event.wait(5.0):
+        reconnect_at = 0.0
+        while self._running and not self._stop_event.wait(5.0) and session == self._session_id:
             if self.state_machine.state == CourseState.COMPLETED or self._course_completed_emitted:
                 return
-            if self._quiz_busy and self._active_config and self._active_config.quiz_mode in {"agent", "ai"}:
-                # Waiting for external input or AI generation is intentional, not stalled media.
-                self._last_progress_at = time.monotonic()
-                if (self._active_config.quiz_mode == "agent" and self._connection_lost.is_set()
-                        and self._agent_answer_provider):
-                    provider = self._agent_answer_provider
-                    provider.manager.fail_task(provider.task_id, "QUIZ_PAGE_CHANGED", "The course connection was lost.")
-                continue
             if self._connection_lost.is_set():
-                if not connection_warning:
-                    self.emit("[刷课] 已检测到课件页 CDP 连接中断，正在自动重连。", "warn")
-                    connection_warning = True
+                if time.monotonic() < reconnect_at:
+                    continue
+                if connection_attempts == 0:
+                    self.emit("[刷课] 课件连接中断，正在重连原标签页。", "warn")
+                    if (self._quiz_busy and self._active_config and self._active_config.quiz_mode == "agent"
+                            and self._agent_answer_provider):
+                        provider = self._agent_answer_provider
+                        provider.manager.fail_task(provider.task_id, "QUIZ_PAGE_CHANGED", "The course connection was lost.")
                 connection_attempts += 1
                 self._begin_recovery("cdp", connection_attempts, (self._last_status or {}).get("state"))
                 if self._reconnect_cdp():
-                    self.emit("[刷课] 课件页 CDP 已重连并恢复控制。", "success")
                     self._last_progress_at = time.monotonic()
                     self._finish_recovery((self._last_status or {}).get("state"))
-                    connection_warning = False
                     connection_attempts = 0
-                elif connection_attempts >= 3:
-                    self._pause_after_recovery_failure()
-                    self._emit_event(
-                        "RECOVERY_FAILED", "error", "recovery", "CDP 重连失败：已暂停（3/3）",
-                        state=(self._last_status or {}).get("state"),
-                        data={"reason": "cdp", "attempt": 3, "maxAttempts": 3},
-                    )
-                    return
+                else:
+                    reconnect_at = time.monotonic() + self._retry_delay(connection_attempts)
+                continue
+            if self._quiz_busy and self._active_config and self._active_config.quiz_mode == "agent":
+                self._last_progress_at = time.monotonic()
                 continue
             status = self.status_snapshot()
+            if session != self._session_id or not self._running or self._stop_event.is_set():
+                return
             if not status.get("readOk"):
-                if int(status.get("readFailures") or 0) >= 3:
-                    if self._watchdog_recoveries >= 3:
-                        self._pause_after_recovery_failure()
-                        self._emit_event(
-                            "RECOVERY_FAILED", "error", "recovery", "页面状态持续读取失败：已暂停（3/3）",
-                            state=status.get("state"), data={"reason": "status-read", "attempt": 3, "maxAttempts": 3},
-                        )
-                        return
-                    if not self._stall_active or time.monotonic() - self._last_progress_at >= 25.0:
-                        attempt = self._watchdog_recoveries + 1
-                        self._begin_recovery("status-read", attempt, status.get("state"))
-                        self._last_progress_at = time.monotonic()
-                        self.inject_main_script(self._active_config) if self._active_config else None
+                if int(status.get("readFailures") or 0) >= 3 and (
+                    not self._stall_active or time.monotonic() - self._last_progress_at >= self._retry_delay(self._watchdog_recoveries, 25)
+                ):
+                    self._begin_recovery("status-read", self._watchdog_recoveries + 1, status.get("state"))
+                    self._last_progress_at = time.monotonic()
+                    self._restore_script()
                 continue
-            self._last_status = status
-            if any(item.get('error') for item in status.get('slideDocuments', [])):
+            if self._stall_reason == "status-read":
+                self._finish_recovery(status.get("state"))
                 self._last_progress_at = time.monotonic()
-                continue  # 保留文档只读检测，不消耗通用恢复重试，也不误报恢复成功。
+            self._last_status = status
+            if self._quiz_busy:
+                self._last_progress_at = time.monotonic()
+                continue
             dialog = status.get("dialogState")
             if isinstance(dialog, dict) and dialog.get("policy") != "navigation":
                 self._handle_classified_dialog()
@@ -2439,6 +2467,9 @@ class CourseController:
             if status.get("networkDialogPending"):
                 self._handle_network_dialog()
                 continue
+            if any(item.get('error') for item in status.get('slideDocuments', [])):
+                self._last_progress_at = time.monotonic()
+                continue  # 文档线程按资源独立恢复。
             if status.get("courseFinished"):
                 self._enqueue_course_event({"type": "course-finished", "state": status.get("state")})
             signature = self._progress_signature(status)
@@ -2451,17 +2482,9 @@ class CourseController:
                     self._finish_recovery(state)
                 continue
             stalled_for = time.monotonic() - self._last_progress_at
-            retry_delay = 35.0 if self._stall_active and self._stall_reason == "navigation" else 25.0
-            if stalled_for < retry_delay:
+            initial = 35.0 if self._stall_reason == "navigation" else 25.0
+            if stalled_for < self._retry_delay(self._watchdog_recoveries, initial):
                 continue
-            if self._watchdog_recoveries >= 3:
-                self._pause_after_recovery_failure()
-                self._emit_event(
-                    "RECOVERY_FAILED", "error", "recovery",
-                    "恢复失败：已暂停（3/3）", state=status.get("state"),
-                    data={"reason": self._stall_reason or "no-progress", "attempt": 3, "maxAttempts": 3},
-                )
-                return
             attempt = self._watchdog_recoveries + 1
             reason = "navigation" if self.state_machine.state in {CourseState.WAITING_PAGE_CONFIRM, CourseState.READY_FOR_NEXT, CourseState.NAVIGATING} else "video" if status.get("videos") else "no-progress"
             self._begin_recovery(reason, attempt, status.get("state"))
@@ -2477,20 +2500,49 @@ class CourseController:
             if self._quiz_busy:
                 return
             self._quiz_busy = True
+            quiz_session = self._session_id
         count = int(event.get("unfinished") or 0)
         self._emit_event(
             "QUIZ_DETECTED", "info", "quiz", f"检测到测验：{count} 题",
             state=(self._last_status or {}).get("state"), data={"count": count},
         )
-        threading.Thread(target=self._run_quiz_handler, name="course-quiz", daemon=True).start()
+        threading.Thread(target=self._run_quiz_handler, args=(quiz_session,), name="course-quiz", daemon=True).start()
 
-    def _run_quiz_handler(self) -> None:
+    def _run_quiz_handler(self, quiz_session: str | None = None) -> None:
         config = self._active_config
-        quiz_session = self._session_id
+        if quiz_session is None:
+            quiz_session = self._session_id
         label = "Agent" if config and config.quiz_mode == "agent" else "AI"
+        page_id = ""
+
+        def wait_for_manual(reason: str) -> None:
+            # 执行阶段可能已经点击提交。只观察人工完成或换页，绝不重新提交。
+            self._manual_quiz_session = quiz_session
+            self.emit(f"[刷课] {reason}，等待人工处理测验。", "warn")
+            delay = 0.5
+            while self._running and self._session_id == quiz_session and not self._stop_event.is_set():
+                status = self.status_snapshot()
+                current = str((status.get("page") or {}).get("id") or "")
+                record_complete = bool((status.get("state") or {}).get("recordComplete"))
+                if status.get("readOk") and not status.get("quizLoading", True) and current and (
+                    (page_id and current != page_id) or
+                    ((status.get("quizUnfinished") == 0 or
+                      (status.get("quizUnfinished") == -1 and record_complete))
+                     and status.get("quizStartPending") is False)
+                ):
+                    self._last_progress_at = time.monotonic()
+                    self.emit("[刷课] 已确认测验完成或页面已切换，恢复课程。", "info")
+                    return
+                self._stop_event.wait(delay)
+                delay = min(delay * 2, 5.0)
+
         try:
-            if not config or not config.quiz_auto_answer or config.quiz_mode == "disabled":
+            if (self._session_id != quiz_session or not config or not config.quiz_auto_answer
+                    or config.quiz_mode == "disabled"):
                 return
+            if config.quiz_mode == "ai":
+                status = self.status_snapshot()
+                page_id = str((status.get("page") or {}).get("id") or "") if status.get("readOk") else ""
             provider = self._agent_answer_provider if config.quiz_mode == "agent" else self._ai_answer_provider
             if provider is None:
                 raise RuntimeError(f"{label} 测验答题服务未连接，请重新启动任务。")
@@ -2509,6 +2561,9 @@ class CourseController:
                 return
             if result["state"] != "completed":
                 reason = result.get("reason") or (result.get("error") or {}).get("message") or "当前测验未完成"
+                if config.quiz_mode == "ai":
+                    wait_for_manual(reason)
+                    return
                 self.emit(f"[刷课] {reason}，已停止课程任务，请人工检查。", "warn")
                 self.stop()
                 return
@@ -2523,6 +2578,9 @@ class CourseController:
         except Exception as error:
             if self._session_id != quiz_session or self._stop_event.is_set():
                 return
+            if config and config.quiz_mode == "ai":
+                wait_for_manual(str(error))
+                return
             self.emit(f"[刷课] {label} 测验处理失败：{error}", "warn")
             self.stop()
         finally:
@@ -2530,6 +2588,7 @@ class CourseController:
                 with self._quiz_gate_lock:
                     # 先让 Python 接受就绪事件，再释放浏览器；反序会丢掉
                     # eval_js 响应抵达前已经发出的唯一一条 next-ready。
+                    self._manual_quiz_session = None
                     self._quiz_busy = False
                     if self._running:
                         self.eval_js("window.__yxy_agent_waiting = false")
@@ -2566,7 +2625,7 @@ class CourseController:
         # 页面明确完成后仍留出一个短阅读/反应窗口；等待可被停止操作立即打断。
         if self._stop_event.wait(random.uniform(1.4, 3.8)) or not self._running:
             return
-        # 每个恢复周期只点击一次；由外层看门狗做带间隔的有限重试，避免连续点按。
+        # 每个恢复周期只点击一次；由外层看门狗做退避重试，避免连续点按。
         result = self.action_executor.execute_navigation(max_retries=1, verify_timeout=10.0)
         if result.ok:
             self.state_machine.navigation_succeeded(self._state_key(result.page_state))
@@ -2591,7 +2650,7 @@ class CourseController:
                     self._emit_course_completed(status.get("state"))
                 return
         self.state_machine.navigation_failed()
-        attempt = min(3, self._watchdog_recoveries + 1)
+        attempt = self._watchdog_recoveries if self._stall_active else 1
         self._begin_recovery("navigation", attempt, (result.page_state or (self._last_status or {}).get("state")))
         self._last_progress_at = time.monotonic()
 
@@ -2785,6 +2844,28 @@ class CourseController:
         finally:
             self._cdp_call('Runtime.releaseObject', {'objectId': object_id}, timeout=5.0)
 
+    def _retry_slide_resource(self, item: dict, key: tuple[str, str], context_id: int | None) -> None:
+        page, resource = key
+        now = time.monotonic()
+        # 先给播放器一次完整的加载窗口，再尝试刷新子框架。
+        attempts, due = self._resource_retry.setdefault(key, (0, now + 30))
+        if now < due:
+            return
+        self._resource_retry[key] = attempts + 1, now + self._retry_delay(attempts + 3)
+        url = item.get("url", "")
+        host = urlsplit(url).hostname or ""
+        if not item.get("id") or not (host == "ulearning.cn" or host.endswith(".ulearning.cn")):
+            return
+        # 仅重载仍属于当前页的出错子框架，避免整页刷新丢失视频进度或测验输入。
+        fresh = self._cdp_eval(SLIDE_STATE_JS, timeout=5.0, context_id=context_id, session_id=item.get("sessionId"))
+        slide = (fresh or {}).get("result", {}).get("value") or {}
+        if (slide.get("resource") != resource or slide.get("state") not in {"slides-loading", "slides-error"}
+                or self._quiz_busy_now() or (self._read_bootstrap_state() or {}).get("page") != page
+                or not self._running or self._stop_event.is_set()):
+            return
+        self._cdp_call("Page.navigate", {"frameId": item["id"], "url": url},
+                       timeout=5.0, session_id=item.get("sessionId"))
+
     def _advance_slide_document(self, item: dict, state: dict, *, context_id=None) -> dict:
         page = str((self._read_bootstrap_state() or {}).get('page') or '')
         resource = state.get('resource', '')
@@ -2807,7 +2888,7 @@ class CourseController:
             self._slide_progress[key] = progress
             self.eval_js('window.__yxy_slide_progress=window.__yxy_slide_progress||{};'
                          'window.__yxy_slide_progress[' + json.dumps(resource) + ']=' + json.dumps(progress))
-            if error and not (progress.get('skipped') and old_progress.get('skipped')):
+            if error and not old_error and not progress.get('skipped'):
                 self._stall_active = False
                 self._stall_reason = ''
                 self._watchdog_recoveries = 0
@@ -2821,7 +2902,7 @@ class CourseController:
                 if error != old_error or old_progress.get('skipped'):
                     position = f"（第 {progress['current']}/{progress['total']} 张）" if progress['total'] else ''
                     self._emit_event('RESOURCE_ERROR', 'error', 'content',
-                                     error['message'] + position + '，已停止翻页并等待资源恢复；不会自动刷新或跳过。',
+                                     error['message'] + position + '，等待资源恢复，将定期重新加载该文档。',
                                      state={'page': page}, data={'source': 'course-player', **error,
                                                               'current': progress['current'], 'total': progress['total']})
             elif old_error:
@@ -2836,7 +2917,10 @@ class CourseController:
             return {**state, 'state': 'slides-wait'}
         publish(state)
         if state.get('state') != 'slides':
+            if not self._slide_progress.get(key, {}).get('skipped'):
+                self._retry_slide_resource(item, key, context_id)
             return {**state, 'page': page}
+        self._resource_retry.pop(key, None)
         current, total = state['current'], state['total']
         if not previous or not previous.get('ready') or previous.get('current') != current or previous.get('total') != total:
             return {**state, 'state': 'slides-reading', 'page': page}
@@ -2844,8 +2928,8 @@ class CourseController:
             publish(state, completed=True)
             return {**state, 'state': 'slides-complete', 'page': page}
         attempt_key = (page, resource, current)
-        if self._slide_attempts.get(attempt_key, 0) >= 3:
-            self._document_log_once(f'slides:{attempt_key}', f'[刷课] PPT 第 {current}/{total} 张翻页未生效，已停止重复点击。', 'warn')
+        last_attempt = self._slide_attempts.get(attempt_key)
+        if last_attempt is not None and time.monotonic() - last_attempt < 10.0:
             return {**state, 'state': 'slides-wait'}
         fresh = read()
         if isinstance(fresh, dict) and fresh.get('resource') == resource and fresh.get('state') == 'slides-error':
@@ -2858,8 +2942,9 @@ class CourseController:
         point = self._slide_target_point(item, fresh)
         if point is None or not self._running or self._quiz_busy or str((self._read_bootstrap_state() or {}).get('page') or '') != page:
             return {**state, 'state': 'slides-wait'}
-        self._slide_attempts[attempt_key] = self._slide_attempts.get(attempt_key, 0) + 1
+        self._slide_attempts[attempt_key] = time.monotonic()
         if not self.action_executor.execute_click(*point):
+            self._document_log_once(f'slides:{attempt_key}', f'[刷课] PPT 第 {current}/{total} 张点击失败，将继续重试。', 'warn')
             return {**state, 'state': 'slides-wait'}
         for _ in range(80):
             if self._stop_event.wait(0.05) or not self._running:
@@ -2882,6 +2967,7 @@ class CourseController:
                 return {**after, 'state': 'slides-reading', 'page': page}
             if after.get('current') not in (current, current + 1):
                 break
+        self._document_log_once(f'slides:{attempt_key}', f'[刷课] PPT 第 {current}/{total} 张翻页未确认，将继续重试。', 'warn')
         return {**state, 'state': 'slides-wait'}
 
     def _handle_document_scroll_state(self, item: dict, state: dict) -> None:
@@ -3001,6 +3087,7 @@ class CourseController:
             self._stop_event.wait(self._document_poll_delay(interval, document_states))
 
     def _reset_document_state(self) -> None:
+        self._resource_retry.clear()
         self._slide_progress.clear()
         self._slide_attempts.clear()
         self._document_scrolled_frames.clear()
@@ -3015,8 +3102,8 @@ class CourseController:
         values["session_token"] = self._session_token
         script = f"window.__YXY_CONFIG__={json.dumps(values, ensure_ascii=False)};\n{INJECT_JS}"
         result = self._cdp_eval(script, timeout=15.0)
-        if result is None:
-            self.emit("[刷课] 注入 JS 超时", "warn")
+        if result is None or result.get("exceptionDetails"):
+            self.emit("[刷课] 页面控制脚本未能启动", "warn")
             return False
         return True
 
@@ -3060,6 +3147,7 @@ class CourseController:
                 self.emit(f"[刷课] 无法启动：{error}", "warn")
                 return False
             self._stop_event.clear()
+            self._manual_quiz_session = None
             self._quiz_busy = False
             self._quiz_start_attempts = set()
             self._dialog_attempts.clear()
@@ -3102,6 +3190,11 @@ class CourseController:
             self.emit("[刷课] 已定位课件标签页，正在连接 CDP…", "info")
             if not self.attach():
                 self.state_machine.fail()
+                return False
+            self._course_identity = self._read_course_identity()
+            if not self._course_identity:
+                self.emit("[刷课] 暂时无法确认课件身份，未接管页面。", "warn")
+                self.stop()
                 return False
             self.eval_js("window.__yxy_agent_waiting = false")
             # 连接完成即进入 LOADING，确保注入脚本同步产生的首批媒体事件不会
@@ -3175,6 +3268,7 @@ class CourseController:
         with self._lifecycle_lock:
             was_active = self._running or self.ws is not None
             self._stop_event.set()
+            self._manual_quiz_session = None
             if self.ws is not None and self._running:
                 try:
                     self._cdp_eval("window.__yxy_controller && window.__yxy_controller.cleanup()", timeout=3.0)

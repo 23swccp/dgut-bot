@@ -1,7 +1,7 @@
 """弹窗执行策略离线测试；真实 DOM 分支另由 quiz_simulator 覆盖。"""
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from dgutbot.course.dialogs import handle_dialog
 from dgutbot.course.yxy_course import PagePlan, CourseController, CourseConfig
@@ -41,13 +41,18 @@ class DialogTests(unittest.TestCase):
         self.assertEqual(result[0], 'dismissed')
         click.assert_called_once()
 
-    def test_reappearing_dialog_does_not_reset_retry_budget(self):
+    def test_reappearing_dialog_retries_after_cooldown(self):
         ledger = {}
-        for attempt in range(5):
-            result, click = self.execute(Mock(side_effect=[{'dialog': dialog()}, {'dialog': None}]), ledger)
-            self.assertEqual(result[0], 'dismissed' if attempt < 3 else 'exhausted')
-            self.assertEqual(click.call_count, int(attempt < 3))
-        self.assertEqual(ledger, {('test-page', 'suspend'): 3})
+        with patch('dgutbot.course.dialogs.time.monotonic') as clock:
+            for attempt in range(5):
+                clock.return_value = 100 + attempt * 5
+                result, click = self.execute(Mock(side_effect=[{'dialog': dialog()}, {'dialog': None}]), ledger)
+                self.assertEqual(result[0], 'dismissed')
+                click.assert_called_once()
+                result, click = self.execute(Mock(return_value={'dialog': dialog()}), ledger)
+                self.assertEqual(result[0], 'cooldown')
+                click.assert_not_called()
+        self.assertEqual(ledger, {('test-page', 'suspend'): 120})
         result, _ = self.execute(Mock(side_effect=[{'dialog': dialog(page='next-page')}, {'dialog': None}]), ledger)
         self.assertEqual(result[0], 'dismissed')
 

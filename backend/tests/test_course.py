@@ -234,7 +234,7 @@ class InjectScriptTests(unittest.TestCase):
         handler.assert_not_called()
         self.assertFalse(controller._quiz_busy)
 
-    def test_ai_failure_stops_without_page_actions_or_submission(self):
+    def test_ai_failure_waits_for_manual_completion_without_submitting(self):
         controller = CourseController(lambda *_: None)
         controller._active_config = CourseConfig(quiz_mode="ai")
         controller._session_id = "session"
@@ -244,6 +244,13 @@ class InjectScriptTests(unittest.TestCase):
         controller._ai_answer_provider.answer.return_value = {"state": "failed", "reason": "invalid JSON"}
         controller.eval_js = Mock(return_value=True)
         controller.stop = Mock()
+        controller.status_snapshot = Mock(side_effect=[
+            {"readOk": True, "page": {"id": "page"}},
+            {"readOk": False, "quizLoading": False, "page": {"id": "page"}, "quizUnfinished": 0, "quizStartPending": False},
+            {"readOk": True, "quizLoading": True, "page": {"id": "page"}, "quizUnfinished": 0, "quizStartPending": False},
+            {"readOk": True, "quizLoading": False, "page": {"id": "page"}, "quizUnfinished": 0, "quizStartPending": False},
+        ])
+        controller._stop_event.wait = Mock(return_value=False)
         handler = Mock()
         controller.action_executor.execute_click = Mock()
         controller.action_executor.insert_text = Mock()
@@ -253,7 +260,7 @@ class InjectScriptTests(unittest.TestCase):
         controller.action_executor.execute_click.assert_not_called()
         controller.action_executor.insert_text.assert_not_called()
         controller._emit_event.assert_not_called()
-        controller.stop.assert_called_once()
+        controller.stop.assert_not_called()
         self.assertFalse(controller._quiz_busy)
 
     def test_old_ai_worker_cannot_stop_restarted_session(self):
@@ -277,7 +284,7 @@ class InjectScriptTests(unittest.TestCase):
         controller.stop.assert_not_called()
         self.assertTrue(controller._quiz_busy)
 
-    def test_ai_skip_stops_without_claiming_submission(self):
+    def test_ai_skip_waits_without_claiming_submission(self):
         events = []
         controller = CourseController(lambda *args: events.append(args))
         controller._active_config = CourseConfig(quiz_mode="ai")
@@ -285,12 +292,16 @@ class InjectScriptTests(unittest.TestCase):
         controller._running = True
         controller.eval_js = Mock(return_value=True)
         controller.stop = Mock()
+        controller.status_snapshot = Mock(side_effect=[
+            {"readOk": True, "page": {"id": "page"}},
+            {"readOk": True, "quizLoading": False, "page": {"id": "page"}, "quizUnfinished": 0, "quizStartPending": False},
+        ])
         controller._emit_event = Mock()
         controller._ai_answer_provider = Mock()
         controller._ai_answer_provider.answer.return_value = {"state": "skipped", "reason": "当前题型未启用"}
         with patch('yxy_course.QuizHandler') as handler:
             controller._run_quiz_handler()
-        controller.stop.assert_called_once()
+        controller.stop.assert_not_called()
         controller._emit_event.assert_not_called()
         self.assertTrue(any("当前题型未启用" in args[0] for args in events))
 
@@ -655,7 +666,7 @@ class CourseControllerLifecycleTests(unittest.TestCase):
             self.assertFalse(controller._handle_network_dialog())
             click.assert_not_called()
 
-    def test_network_prompt_failed_verification_has_bounded_retries(self):
+    def test_network_prompt_failed_verification_cools_down(self):
         controller, events = self.observable_controller()
         controller._active_config = CourseConfig()
         dialog = {"type": "docNoWifi", "policy": "network", "page": "1", "signature": "network",
@@ -668,8 +679,8 @@ class CourseControllerLifecycleTests(unittest.TestCase):
         ):
             for _ in range(4):
                 self.assertFalse(controller._handle_network_dialog())
-        self.assertEqual(click.call_count, 3)
-        self.assertEqual([event['code'] for event in events], ['DIALOG_UNRESOLVED', 'DIALOG_UNRESOLVED'])
+        self.assertEqual(click.call_count, 1)
+        self.assertEqual([event['code'] for event in events], ['DIALOG_UNRESOLVED'])
 
     def test_page_completed_is_emitted_once_for_all_videos(self):
         controller, events = self.observable_controller()
@@ -851,6 +862,7 @@ class CourseControllerLifecycleTests(unittest.TestCase):
         with (
             patch.object(controller, "find_course_tab", return_value="ws://course"),
             patch.object(controller, "attach", side_effect=lambda: setattr(controller, "_running", True) or True),
+            patch.object(controller, "_read_course_identity", return_value="course"),
             patch.object(controller, "_return_to_course_start", return_value={"page": "first", "pageName": "引论"}),
             patch.object(controller, "inject_main_script", return_value=True) as inject,
         ):
@@ -863,6 +875,7 @@ class CourseControllerLifecycleTests(unittest.TestCase):
         with (
             patch.object(controller, "find_course_tab", return_value="ws://course"),
             patch.object(controller, "attach", side_effect=lambda: setattr(controller, "_running", True) or True),
+            patch.object(controller, "_read_course_identity", return_value="course"),
             patch.object(controller, "_read_bootstrap_state", return_value={"page": "quiz"}),
             patch.object(controller, "_return_to_course_start") as navigate,
             patch.object(controller, "inject_main_script", return_value=True),
@@ -875,6 +888,7 @@ class CourseControllerLifecycleTests(unittest.TestCase):
         with (
             patch.object(controller, "find_course_tab", return_value="ws://course"),
             patch.object(controller, "attach", side_effect=lambda: setattr(controller, "_running", True) or True),
+            patch.object(controller, "_read_course_identity", return_value="course"),
             patch.object(controller, "_read_bootstrap_state", return_value=None),
             patch.object(controller, "_return_to_course_start") as navigate,
         ):
