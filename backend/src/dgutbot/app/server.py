@@ -174,7 +174,7 @@ class LocalApiHandler(BaseHTTPRequestHandler):
             CLIENT_CLOSED_EVENT.set()
             self._send_json(HTTPStatus.OK, {"ok": True})
             return
-        if self.path == "/api/agent/call":
+        if self.path in {"/api/agent/call", "/api/cli"}:
             self._handle_agent_call()
             return
         if self.path != "/api/command":
@@ -280,7 +280,11 @@ class LocalApiHandler(BaseHTTPRequestHandler):
             payload = request.get("input", {})
             if not isinstance(payload, dict):
                 raise AgentError("TOOL_INPUT_INVALID", "Tool input must be a JSON object.")
-            result = handle_agent(tool, payload)
+            if self.path == "/api/cli":
+                from dgutbot.app.terminal import dispatch
+                result = dispatch(tool, payload)
+            else:
+                result = handle_agent(tool, payload)
             envelope = response(
                 ok=True,
                 request_id_value=request_id_value,

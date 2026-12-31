@@ -62,7 +62,7 @@ class AgentService:
         self.leases.set("monitor_task", "monitor", bool(monitor and monitor.is_alive()))
         return self.leases.active()
 
-    def start_course(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def start_course(self, payload: dict[str, Any], *, inline: bool = False) -> dict[str, Any]:
         with self._lock:
             controller = getattr(self.backend, "_course_controller", None)
             if self._starting or self.tasks.has_active() or (controller and controller._running):
@@ -75,6 +75,10 @@ class AgentService:
             self._session_id = ""
             self._cancel_requested.clear()
             self._starting = True
+        if inline:
+            # 自动打开课件时调用方持有课程锁，需要在释放前确认控制器已经启动。
+            self._start_course(task["taskId"], payload)
+            return self.tasks.get(task["taskId"])
         threading.Thread(target=self._start_course, args=(task["taskId"], payload), name="agent-course-start", daemon=True).start()
         return task
 

@@ -111,6 +111,16 @@ class EventBuffer:
             events = [dict(event) for event in self._events if int(event["seq"]) > after_seq]
             return {"events": events, "latestSeq": self._seq}
 
+    def terminal_lines(self, after_seq: int | None) -> dict[str, Any]:
+        with self._lock:
+            if after_seq is None:
+                events = list(self._events)[-100:]
+            else:
+                events = [event for event in self._events if event["seq"] > after_seq][:100]
+            cursor = events[-1]["seq"] if events else self._seq
+            more = cursor < self._seq
+        return {"lines": [redact(event["message"]) for event in events], "cursor": cursor, "hasMore": more}
+
     def log_page(
         self, *, after_seq: int = 0, before_seq: int | None = None,
         level: str = "", module: str = "", query: str = "", limit: int = 400,
@@ -353,10 +363,10 @@ def _export_log_report(payload: dict[str, Any]) -> dict[str, Any]:
     return {"path": str(path), "count": len(events), "module": module, "level": level, "query": query}
 
 
-def handle(command: str, payload: dict[str, Any]) -> dict[str, Any]:
+def handle(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[str, Any]:
     started = time.perf_counter()
     try:
-        result = _dispatch(command, payload)
+        result = _dispatch(command, payload, quiz_mode=quiz_mode)
     except Exception as error:
         _record_command(command, payload, None, error, (time.perf_counter() - started) * 1000)
         raise
@@ -364,7 +374,7 @@ def handle(command: str, payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _dispatch(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[str, Any]:
     if command == "get_log_events":
         page = EVENT_BUFFER.log_page(
             after_seq=int(payload.get("afterSeq") or 0),
@@ -520,13 +530,20 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": resumed, "signStatus": backend.sign_monitor_status(),
                 "error": "" if resumed else "请先登录原学生账号；恢复记录将保留"}
     if command == "start_course_helper":
+        if quiz_mode == "agent":
+            task = AGENT_SERVICE.start_course({
+                "rate": backend.config.course_playback_rate, "quizMode": quiz_mode, "quizRequestTimeoutMs": 600000,
+            }, inline=True)
+            return {"ok": task["state"] not in {"failed", "cancelled"}, "task": task}
         start_options = {"current_page": True, "redo_quiz": True} if payload.get("redoQuiz") is True else {"current_page": True} if payload.get("currentPage") else {}
-        if backend.config.course_quiz_auto_answer:
+        if quiz_mode == "disabled":
+            return {"ok": backend.start_course_helper(quiz_mode="disabled", **start_options)}
+        if quiz_mode == "ai" or backend.config.course_quiz_auto_answer:
             provider = UlearningAiAnswerProvider(
                 AI_BRIDGE, backend.course_controller.emit, backend.config.course_ai_model_id,
             )
             started = backend.start_course_helper(quiz_mode="ai", ai_provider=provider, **start_options)
-            return {"ok": started, "quizAutoAnswerArmed": backend.config.course_quiz_auto_answer}
+            return {"ok": started, "quizAutoAnswerArmed": True}
         return {"ok": backend.start_course_helper(**start_options)}
     if command == "stop_course_helper":
         backend.stop_course_helper()
@@ -587,7 +604,7 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
             def open_and_start() -> None:
                 backend.auto_open_course(
                     item_id,
-                    lambda: bool(handle("start_course_helper", {}).get("ok")),
+                    lambda: bool(handle("start_course_helper", {}, quiz_mode=quiz_mode).get("ok")),
                     expected_generation=generation,
                 )
 

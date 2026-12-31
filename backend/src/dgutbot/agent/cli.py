@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, HTTPRedirectHandler, ProxyHandler, build_opener
 
-from dgutbot.agent.protocol import SCHEMA_VERSION, error_response, request_id
+from dgutbot.agent.terminal import COMMANDS, HELP, validate
+from dgutbot.agent.protocol import AgentError, SCHEMA_VERSION, error_response, request_id
 from dgutbot.agent.runtime import RuntimeInfo, load_runtime, verify_runtime_health
 from version import APP_VERSION
 
@@ -90,20 +92,26 @@ def _request(info: RuntimeInfo, action: str, tool: str, payload: dict[str, Any],
     else:
         body = json.dumps({"tool": tool, "input": payload}, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
+        route = "cli" if action == "terminal" else "agent/call"
         request = Request(
-            f"http://127.0.0.1:{info.port}/api/agent/call",
+            f"http://127.0.0.1:{info.port}/api/{route}",
             data=body,
             headers=headers,
             method="POST",
         )
+    limit = 16 * MAX_INPUT_BYTES if action == "terminal" else MAX_INPUT_BYTES
     try:
-        with local_open(request, timeout=35) as response:
-            raw = response.read(MAX_INPUT_BYTES + 1)
+        with local_open(request, timeout=90 if action == "terminal" else 35) as response:
+            raw = response.read(limit + 1)
     except HTTPError as error:
-        raw = error.read(MAX_INPUT_BYTES + 1)
+        if action == "terminal" and tool == "logs" and error.code >= 500:
+            raise CliFailure("SERVICE_UNREACHABLE", "暂时无法读取日志", 3) from error
+        if action == "terminal" and error.code == 404:
+            raise CliFailure("CLI_UNSUPPORTED", "当前服务不支持快捷命令，请重启到新版后端。", 5)
+        raw = error.read(limit + 1)
     except (OSError, URLError) as error:
         raise CliFailure("SERVICE_UNREACHABLE", "The local service cannot be reached.", 3, tool=tool) from error
-    if len(raw) > MAX_INPUT_BYTES:
+    if len(raw) > limit:
         raise CliFailure("PROTOCOL_RESPONSE_INVALID", "The service response is too large.", 5, tool=tool)
     try:
         value = json.loads(raw.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
@@ -131,12 +139,37 @@ def _request(info: RuntimeInfo, action: str, tool: str, payload: dict[str, Any],
     return value
 
 
+def _terminal_input(tool, args):
+    _, key = COMMANDS[tool]
+    payload = {}
+    if key and args and not args[0].startswith("--"):
+        payload[key] = args.pop(0)
+    if tool in {"course.start", "course.open"} and len(args) == 2 and args[0] == "--quiz":
+        payload["quizMode"] = args[1]
+    elif tool in {"course.scan", "homework.scan"} and args == ["--force"]:
+        payload["force"] = True
+    elif tool == "review.submit" and len(args) == 2 and args[0] == "--input":
+        payload["drafts"] = _read_input(args[1]).get("drafts")
+    elif args:
+        raise CliFailure("TOOL_INPUT_INVALID", "参数有误，请查看 --help", 2)
+    try:
+        validate(tool, payload)
+    except AgentError as error:
+        raise CliFailure(error.code, error.message, 2) from error
+    return payload
+
+
 def execute(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
     req_id = request_id()
     tool: str | None = None
     try:
-        action, tool, input_path = _parse_args(list(sys.argv[1:] if argv is None else argv))
-        payload = {} if action == "capabilities" else _read_input(input_path)
+        args = list(sys.argv[1:] if argv is None else argv)
+        if args and args[0] in COMMANDS:
+            action, tool = "terminal", args[0]
+            payload = _terminal_input(tool, args[1:])
+        else:
+            action, tool, input_path = _parse_args(args)
+            payload = {} if action == "capabilities" or (not input_path and sys.stdin.isatty()) else _read_input(input_path)
         info = load_runtime()
         verify_runtime_health(info)
         result = _request(info, action, tool, payload, req_id)
@@ -184,10 +217,57 @@ def execute(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
         return result, exit_code
 
 
+def _logs(follow: bool) -> int:
+    instance, cursor = None, None
+    disconnected = False
+    while True:
+        try:
+            info = load_runtime()
+            if info.instance_id != instance:
+                instance, cursor = info.instance_id, None
+            payload = {} if cursor is None else {"afterSeq": cursor}
+            result = _request(info, "terminal", "logs", payload, request_id())
+            if not result["ok"]:
+                print(result["error"]["message"], file=sys.stderr)
+                return 4
+            page = result["result"]
+            for line in page["lines"]:
+                sys.stdout.buffer.write((line + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
+            cursor = page["cursor"]
+            disconnected = False
+            if not follow:
+                return 0
+            if page.get("hasMore"):
+                continue
+        except (AgentError, CliFailure) as error:
+            retry = error.retryable if isinstance(error, AgentError) else error.exit_code == 3
+            if not disconnected:
+                print(error.message, file=sys.stderr)
+            if not follow or not retry:
+                return error.exit_code if isinstance(error, CliFailure) else 3
+            disconnected = True
+        time.sleep(0.75)
+
+
 def run(argv: list[str] | None = None) -> int:
-    result, exit_code = execute(argv)
+    args = list(sys.argv[1:] if argv is None else argv)
     try:
+        if args in (["--help"], ["-h"], ["help"]):
+            sys.stdout.buffer.write((HELP + "\n").encode("utf-8"))
+            return 0
+        if args == ["--help", "--json"]:
+            _write_json({"commands": list(COMMANDS), "help": HELP})
+            return 0
+        if args == ["serve"]:
+            from dgutbot.app.browser_launcher import serve_terminal
+            return serve_terminal()
+        if args in (["logs"], ["logs", "-f"], ["logs", "--follow"]):
+            return _logs(len(args) == 2)
+        result, exit_code = execute(args)
         _write_json(result)
+    except KeyboardInterrupt:
+        return 130
     except (OSError, ValueError):
         # Never attempt a second JSON document after a partial stdout write.
         return 70

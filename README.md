@@ -138,3 +138,26 @@ npm ci --prefix frontend
 ```
 
 如果您想要参与贡献:接口、代码约定和测试方式见[开发文档](./开发文档.md)。
+
+### 从命令行运行
+
+在项目根目录安装 Python 依赖后即可使用。运行 `python dgutctl.py --help` 查看命令，加 `--json` 可供脚本读取。新版桌面服务运行时可直接连接。独立使用时，在一个终端运行 `python dgutctl.py serve` 并保持终端开启，按 Ctrl+C 停止服务。此模式不启动助手页面或 Vite，课件仍需要调试浏览器。
+
+另开终端，按以下顺序操作。
+
+```powershell
+python dgutctl.py login
+# 完成浏览器登录后
+python dgutctl.py load
+python dgutctl.py course.scan
+python dgutctl.py course.list
+# 从 result.scan.groups[].items[] 复制 canAutoOpen 为 true 的条目 id
+python dgutctl.py course.open "替换为条目id" --quiz ai
+python dgutctl.py course.status
+python dgutctl.py logs -f
+```
+
+- `course.open` 返回成功表示已接受请求。用 `course.list` 查看 `openPhase` 和 `openError`。已经打开课件时用 `course.start`。用 `course.stop` 停止刷课和打开重试。
+- `--quiz` 可选 `ai`、`disabled`、`agent`。省略时沿用桌面设置。选择 `agent` 后需外部程序通过原有 `call quiz.*` 工具处理待答题目。指定模式只影响这一次启动。
+- `logs` 显示最近 100 条原始消息，`-f` 持续跟随并在服务重启后重新连接。按 Ctrl+C 结束跟随不影响后台任务。服务退出后内存中的任务和日志会清空。
+- `homework.scan` 和 `homework.status` 用于查看作业。两种扫描都可加 `--force` 刷新缓存。`review.submit` 会实际提交互评，输入文件应为带有 `drafts` 数组的 UTF-8 JSON 对象。`export.list` 查看课件目录，`export.start <courseId>` 启动导出。
