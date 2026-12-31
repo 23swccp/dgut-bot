@@ -363,10 +363,10 @@ def _export_log_report(payload: dict[str, Any]) -> dict[str, Any]:
     return {"path": str(path), "count": len(events), "module": module, "level": level, "query": query}
 
 
-def handle(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[str, Any]:
+def handle(command: str, payload: dict[str, Any], *, quiz_mode=None, resume=None) -> dict[str, Any]:
     started = time.perf_counter()
     try:
-        result = _dispatch(command, payload, quiz_mode=quiz_mode)
+        result = _dispatch(command, payload, quiz_mode=quiz_mode, resume=resume)
         if command == "start_course_helper" and not result["ok"] and backend.course_controller.expired_notice:
             result["error"] = backend.course_controller.expired_notice
     except Exception as error:
@@ -376,7 +376,7 @@ def handle(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[str
     return result
 
 
-def _dispatch(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[str, Any]:
+def _dispatch(command: str, payload: dict[str, Any], *, quiz_mode=None, resume=None) -> dict[str, Any]:
     if command == "get_log_events":
         page = EVENT_BUFFER.log_page(
             after_seq=int(payload.get("afterSeq") or 0),
@@ -603,12 +603,16 @@ def _dispatch(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[
                 return {"ok": False, "error": "正在打开所选课件，请勿重复点击"}
             generation = backend._auto_course_generation
 
+            def start_selected() -> bool:
+                controller = backend.course_controller
+                controller.resume = resume
+                try:
+                    return bool(handle("start_course_helper", {}, quiz_mode=quiz_mode).get("ok"))
+                finally:
+                    controller.resume = None
+
             def open_and_start() -> None:
-                backend.auto_open_course(
-                    item_id,
-                    lambda: bool(handle("start_course_helper", {}, quiz_mode=quiz_mode).get("ok")),
-                    expected_generation=generation,
-                )
+                backend.auto_open_course(item_id, start_selected, expected_generation=generation)
 
             backend.course_scan.set_open_state("opening", selected_id=item_id)
             threading.Thread(target=open_and_start, name="auto-open-course", daemon=True).start()

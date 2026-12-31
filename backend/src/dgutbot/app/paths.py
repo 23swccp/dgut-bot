@@ -41,6 +41,10 @@ def frontend_dist() -> Path:
     return resource_root() / "frontend" / "dist"
 
 
+def checkpoint_path() -> Path:
+    return agent_runtime_root() / "cli-course.json"
+
+
 def agent_runtime_root() -> Path:
     """Keep discovery credentials out of the source tree even in development.
 

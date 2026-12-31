@@ -243,7 +243,9 @@ class QuizHandler:
         start_attempts: set[str] | None = None,
         dialog_attempts: dict | None = None,
         auto_dismiss_dialog: bool = True,
+        before_click_submit: Callable[[str], None] | None = None,
     ) -> None:
+        self.before_click_submit = before_click_submit
         self._evaluate = evaluate
         self._click = click
         self._is_running = is_running
@@ -555,6 +557,8 @@ class QuizExecutor:
             previous_point = point
         if target is None:
             raise AgentError("QUIZ_SUBMIT_FAILED", "The submit target did not become stable before execution.")
+        if h.before_click_submit:
+            h.before_click_submit(state.page_id)
         if not h._click_in_viewport(target, state.viewport):
             raise AgentError("QUIZ_SUBMIT_FAILED", "The single submit attempt failed.")
         for _ in range(50):

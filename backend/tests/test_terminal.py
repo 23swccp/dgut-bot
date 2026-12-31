@@ -33,7 +33,7 @@ def stop():
     sys.stdin.readline()
     app.SHUTDOWN_EVENT.set()
 threading.Thread(target=stop, daemon=True).start()
-sys.exit(run(['serve']))
+sys.exit(app.serve_terminal())
 """
     def invoke(*args):
         return subprocess.run([sys.executable, str(ROOT / "dgutctl.py"), *args], cwd=tmp_path,

@@ -22,6 +22,7 @@ class AgentService:
         self.task_id: str | None = None
         self._session_id = ""
         self._cancel_requested = threading.Event()
+        self.on_stop = None
         self._starting = False
         events.subscribe(self.on_event)
 
@@ -110,6 +111,8 @@ class AgentService:
             self.backend.release_course_start(task_id)
 
     def stop_course(self) -> dict[str, Any]:
+        if self.on_stop:
+            self.on_stop()
         self._cancel_requested.set()
         if self.task_id:
             self.quizzes.cancel_task(self.task_id)

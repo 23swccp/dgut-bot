@@ -7,8 +7,16 @@ from dgutbot.app.commands import AGENT_SERVICE, EVENT_BUFFER, handle
 from dgutbot.logs import redact
 
 
+guard = None
+
+
 def dispatch(name, payload):
     command = validate(name, payload)
+    if name == "quit":
+        if not guard:
+            raise AgentError("COMMAND_FAILED", "quit 仅用于独立 CLI 服务")
+        guard.stop.set()
+        return {"exiting": True}
     if name == "logs":
         return EVENT_BUFFER.terminal_lines(payload.get("afterSeq"))
     if name == "course.stop":
@@ -18,7 +26,23 @@ def dispatch(name, payload):
     if name == "load":
         payload = {"waitSeconds": 5}
     quiz_mode = payload.pop("quizMode", None)
-    result = handle(command, payload, quiz_mode=quiz_mode)
+    if guard and name == "course.open":
+        with guard.lock:
+            try:
+                guard.track(payload["itemId"], quiz_mode)
+            except ValueError as error:
+                raise AgentError("COMMAND_FAILED", str(error)) from error
+            result = handle(command, payload, quiz_mode=quiz_mode)
+            if not result["ok"]:
+                guard.clear()
+    else:
+        if guard and guard.record and name == "course.start":
+            raise AgentError("COMMAND_FAILED", "已有课件任务，请先执行 course.stop")
+        result = handle(command, payload, quiz_mode=quiz_mode)
+    if guard and name == "course.status":
+        result["recovery"] = {"active": bool(guard.record), "restoring": guard.restoring, "message": guard.blocked}
+    if guard and guard.record and name == "course.speed" and result["ok"]:
+        guard.save(rate=payload["rate"])
     if name in {"course.scan", "homework.scan"}:
         scan = result.get("scan") or result.get("homeworkScan") or {}
         if scan.get("state") == "auth_required":

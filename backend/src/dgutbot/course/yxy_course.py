@@ -39,8 +39,8 @@ EVENT_PREFIX = "[yxy:event]"
 
 # 启动时只读 Knockout 课程目录，并通过真实 CDP 点击目录中的第一张页面。
 # 不能调用 view-model 的切页方法，否则页面看似切换但平台可能不记录学习行为。
-FIRST_PAGE_TARGET_JS = r"""
-(function() {
+PAGE_TARGET_FUNCTION_JS = r"""
+(function(wanted) {
   try {
     const observed = function(value) { return typeof value === 'function' ? value() : value; };
     const root = window.koLearnCourseViewModel;
@@ -50,7 +50,7 @@ FIRST_PAGE_TARGET_JS = r"""
     for (const chapter of observed(course && course.chapters) || []) {
       for (const section of observed(chapter.sections) || []) {
         for (const page of observed(section.pages) || []) {
-          if (!observed(page.isHide)) { first = page; break; }
+          if (!observed(page.isHide) && (!wanted || String(observed(page.id)) === wanted)) { first = page; break; }
         }
         if (first) break;
       }
@@ -75,8 +75,9 @@ FIRST_PAGE_TARGET_JS = r"""
   } catch (error) {
     return null;
   }
-})()
+})
 """
+FIRST_PAGE_TARGET_JS = PAGE_TARGET_FUNCTION_JS + '("")'
 
 
 # 页面脚本只负责观察、视频设置和同源文档滚动。所有导航点击均由 Python 侧的
@@ -1607,6 +1608,8 @@ class CourseController:
         self._page_entered_key = ""
         self._video_started_key = ""
         self._content_detected_keys: set[str] = set()
+        self.resume = None
+        self.before_submit = None
         self.expired_notice = ""
         self._course_completed_emitted = False
         self.state_machine = CourseStateMachine()
@@ -2095,9 +2098,10 @@ class CourseController:
         )
         return dict(value) if isinstance(value, dict) else None
 
-    def _return_to_course_start(self, current: dict[str, Any] | None) -> dict[str, Any] | None:
-        """启动会话前回到课程第一张可见页面，并验证 pageId 真实变化。"""
-        target = self.eval_js(FIRST_PAGE_TARGET_JS, timeout=5.0)
+    def _return_to_course_start(self, current: dict[str, Any] | None, page_id: str = "") -> dict[str, Any] | None:
+        """定位断点页或首张可见页面，点击后核对 pageId。"""
+        script = PAGE_TARGET_FUNCTION_JS + f"({json.dumps(page_id)})"
+        target = self.eval_js(script, timeout=5.0)
         if not isinstance(target, dict) or not target.get("page"):
             return None
         expected_page = str(target["page"])
@@ -2116,7 +2120,7 @@ class CourseController:
                 if state and str(state.get("page") or "") == expected_page:
                     return state
                 self._stop_event.wait(0.2)
-            target = self.eval_js(FIRST_PAGE_TARGET_JS, timeout=5.0)
+            target = self.eval_js(script, timeout=5.0)
             if not isinstance(target, dict) or target.get("alreadyCurrent"):
                 break
             try:
@@ -2590,6 +2594,7 @@ class CourseController:
                 start_attempts=self._quiz_start_attempts,
                 dialog_attempts=self._dialog_attempts,
                 auto_dismiss_dialog=config.auto_dismiss_dialog,
+                before_click_submit=self.before_submit,
             )
             result = provider.answer(handler, self) if config.quiz_mode == "agent" else provider.answer(handler, self, config)
             if self._session_id != quiz_session or not self._running:
@@ -3188,6 +3193,8 @@ class CourseController:
             self._dialog_attempts.clear()
             self._dialog_warnings.clear()
             self._connection_lost.clear()
+            if self.resume:
+                config.playback_rate = float(self.resume["rate"])
             self._active_config = config
             self._session_token = uuid.uuid4().hex
             self._session_id = f"course-{datetime.now().astimezone():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
@@ -3241,7 +3248,10 @@ class CourseController:
             if bootstrap_state and bootstrap_state.get("chapterExpired"):
                 self._stop_expired(bootstrap_state, self._session_token)
                 return False
-            if current_page:
+            if self.resume and self.resume["page"]:
+                self._handle_classified_dialog()
+                start_state = self._return_to_course_start(bootstrap_state, self.resume["page"])
+            elif current_page:
                 start_state = bootstrap_state if (bootstrap_state or {}).get("page") else None
             elif preferred_page_id:
                 start_state = bootstrap_state if preferred_page_id == "*" or str((bootstrap_state or {}).get("page") or "") == preferred_page_id else None
@@ -3253,6 +3263,9 @@ class CourseController:
                 self.stop()
                 return False
             bootstrap_state = start_state
+            if bootstrap_state.get("chapterExpired"):
+                self._stop_expired(bootstrap_state, self._session_token)
+                return False
             if redo_quiz and not self._redo_current_quiz():
                 self.state_machine.fail()
                 self.stop()

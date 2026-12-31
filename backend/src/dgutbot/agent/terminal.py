@@ -3,6 +3,7 @@
 from dgutbot.agent.protocol import AgentError
 
 COMMANDS = {
+    "quit": ("quit", ""),
     "login": ("start_browser", ""),
     "load": ("load_session_and_courses", ""),
     "status": ("get_login_status", ""),
@@ -29,7 +30,8 @@ COMMANDS = {
 }
 
 HELP = """dgutctl 命令行
-  serve                         前台运行独立服务，Ctrl+C 停止
+  serve                         守护独立服务，Ctrl+C 或 Ctrl+Alt+Shift+Q 退出
+  quit                          退出独立服务并清除续跑断点
   login / load / status         打开登录页 / 读取登录和课程 / 查看登录状态
   courses                       刷新课程
   course.scan [--force] / course.list     扫描课件 / 查看进度与条目

@@ -260,8 +260,8 @@ def run(argv: list[str] | None = None) -> int:
             _write_json({"commands": list(COMMANDS), "help": HELP})
             return 0
         if args == ["serve"]:
-            from dgutbot.app.browser_launcher import serve_terminal
-            return serve_terminal()
+            from dgutbot.agent.supervisor import supervise
+            return supervise()
         if args in (["logs"], ["logs", "-f"], ["logs", "--follow"]):
             return _logs(len(args) == 2)
         result, exit_code = execute(args)
@@ -275,4 +275,6 @@ def run(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     raise SystemExit(run())

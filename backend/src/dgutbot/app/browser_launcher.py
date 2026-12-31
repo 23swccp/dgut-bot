@@ -301,17 +301,17 @@ class TerminalHandler(LocalApiHandler):
         self.send_error(404)
 
 
-def serve_terminal() -> int:
+def serve_terminal(supervision=None) -> int:
     port = choose_available_port(8765)
     console = sys.stderr
     with EventLogStream(log_line) as output, redirect_stdout(output), redirect_stderr(output):
         try:
-            return _run_background_service(port, api_port=port, console=console)
+            return _run_background_service(port, api_port=port, console=console, supervision=supervision)
         except KeyboardInterrupt:
             return 0
 
 
-def _run_background_service(web_port: int, use_static: bool = False, api_port: int = 8765, *, console=None) -> int:
+def _run_background_service(web_port: int, use_static: bool = False, api_port: int = 8765, *, console=None, supervision=None) -> int:
     """独立持有 API 与前端；启动终端被关闭后此进程仍继续运行。"""
     SHUTDOWN_EVENT.clear()
     reset_client_state()
@@ -328,19 +328,36 @@ def _run_background_service(web_port: int, use_static: bool = False, api_port: i
     runtime = None
     vite: subprocess.Popen | None = None
     output_thread = None
+    if supervision:
+        from dgutbot.app import terminal
     try:
         server_port = web_port if use_static else api_port
         server = ThreadingHTTPServer(("127.0.0.1", server_port), TerminalHandler if console else LocalApiHandler)
         runtime = new_runtime(server_port)
         configure_agent_registry(runtime.instance_id)
         configure_agent_api(runtime.auth_token, runtime.instance_id)
+        if supervision:
+            from dgutbot.app.course_guard import install
+            stop, pulse, ready = supervision
+            terminal.guard = install(stop)
         publish_runtime(runtime)
         threading.Thread(target=server.serve_forever, name="local-api", daemon=True).start()
         server_started = True
         if console:
             print(f"CLI 服务已启动，端口 {server_port}，按 Ctrl+C 停止。", file=console, flush=True)
-            while not SHUTDOWN_EVENT.wait(0.5):
-                pass
+            if supervision:
+                import multiprocessing
+                parent = multiprocessing.parent_process()
+                ready.value = True
+                while not stop.is_set() and parent.is_alive():
+                    pulse.value = time.monotonic()
+                    reason = terminal.guard.check()
+                    if reason:
+                        print(reason + "，准备重建服务。", file=console, flush=True)
+                        return 75
+                    stop.wait(3)
+            else:
+                SHUTDOWN_EVENT.wait()
             return 0
         if use_static:
             print(f"发布包模式：由本地服务直接托管 frontend/dist，前端地址 http://127.0.0.1:{web_port}", flush=True)
@@ -390,6 +407,8 @@ def _run_background_service(web_port: int, use_static: bool = False, api_port: i
             SHUTDOWN_EVENT.wait(0.2)
         return 0
     finally:
+        if supervision and terminal.guard:
+            terminal.guard.restarting = True
         stop_backend_tasks()
         update_manager.stop()
         if server is not None:
