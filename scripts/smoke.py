@@ -48,10 +48,12 @@ def port_open(port: int) -> bool:
         return probe.connect_ex(("127.0.0.1", port)) == 0
 
 
-def wait_health(timeout: float) -> None:
+def wait_health(timeout: float, process: subprocess.Popen | None = None) -> None:
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise SmokeError(f"CLI 服务启动时退出，退出码 {process.returncode}")
         try:
             with urllib.request.urlopen(f"{BASE}/api/health", timeout=2) as response:
                 if response.status == 200:
@@ -187,6 +189,17 @@ def main(argv: list[str]) -> int:
     try:
         absent = cli_json(cli, ["call", "system.health"], 3)
         check(absent["error"]["code"] == "SERVICE_NOT_RUNNING", "未启动服务时返回结构化错误")
+        with subprocess.Popen([str(cli), "serve", "--foreground"],
+                              creationflags=subprocess.CREATE_NO_WINDOW) as service:
+            try:
+                wait_health(HEALTH_TIMEOUT, service)
+                cli_json(cli, ["course.status"], 0)
+                cli_json(cli, ["quit"], 0)
+                check(service.wait(timeout=PORT_CLOSE_TIMEOUT) == 0, "CLI 独立服务正常退出")
+            finally:
+                if service.poll() is None:
+                    subprocess.run(["taskkill", "/PID", str(service.pid), "/T", "/F"], check=False)
+        wait_port_closed(PORT_CLOSE_TIMEOUT)
         debug_port_was_free = not port_open(int(9222))
         print("首次启动…")
         launch(exe)

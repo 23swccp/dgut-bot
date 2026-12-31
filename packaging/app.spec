@@ -73,7 +73,7 @@ exe = EXE(
 cli_analysis = Analysis(
     [str(ROOT / "backend" / "src" / "dgutbot" / "agent" / "cli.py")], pathex=[str(ROOT), str(ROOT / "backend" / "src")], binaries=[], datas=[],
     hiddenimports=[], hookspath=[], hooksconfig={}, runtime_hooks=[],
-    excludes=["pytest", "dgutbot.app.commands", "dgutbot.domain.yxy_backend", "dgutbot.course.yxy_course", "dgutbot.course.yxy_quiz"],
+    excludes=["pytest", "tests", "tools"],
     noarchive=False, optimize=0,
 )
 cli_pyz = PYZ(cli_analysis.pure)
