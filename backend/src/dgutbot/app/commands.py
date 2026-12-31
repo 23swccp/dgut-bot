@@ -367,6 +367,8 @@ def handle(command: str, payload: dict[str, Any], *, quiz_mode=None) -> dict[str
     started = time.perf_counter()
     try:
         result = _dispatch(command, payload, quiz_mode=quiz_mode)
+        if command == "start_course_helper" and not result["ok"] and backend.course_controller.expired_notice:
+            result["error"] = backend.course_controller.expired_notice
     except Exception as error:
         _record_command(command, payload, None, error, (time.perf_counter() - started) * 1000)
         raise

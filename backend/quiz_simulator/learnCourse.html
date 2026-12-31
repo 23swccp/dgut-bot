@@ -167,6 +167,10 @@
       window.showDialogCase = (kind, body, labels, options = {}) => {
         networkStats.kind = kind;
         const fresh = networkPrompt.cloneNode(false);
+        if (kind === 'deferRecordRecovery') {
+          fresh.className = 'jconfirm-box';
+          fresh.setAttribute('role', 'dialog');
+        }
         if (kind === 'userGuide') fresh.className = 'user-guide';
         const info = document.createElement('div');
         info.textContent = body;

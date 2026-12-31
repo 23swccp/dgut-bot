@@ -54,6 +54,35 @@ class AgentTaskTests(unittest.TestCase):
         self.assertFalse(service.active())
         self.assertFalse(controller._running)
 
+    def test_expired_during_session_only_fails_the_matching_task(self):
+        events = EventBuffer()
+        service = AgentService(SimpleNamespace(), events)
+        task_id = service.tasks.create()["taskId"]
+        service.task_id = task_id
+        events.emit_event("SESSION_STARTED", "success", "session", "开始", session_id="current")
+        events.emit_event("CHAPTER_EXPIRED", "warning", "session", "过期", session_id="old")
+        self.assertEqual(service.tasks.get(task_id)["state"], "running")
+        events.emit_event("CHAPTER_EXPIRED", "warning", "session", "过期", session_id="current")
+        events.emit_event("SESSION_STOPPED", "info", "session", "停止", session_id="current")
+        task = service.tasks.get(task_id)
+        self.assertEqual(task["state"], "failed")
+        self.assertEqual(task["error"]["code"], "CHAPTER_EXPIRED")
+
+    def test_expired_before_session_start_is_not_a_retryable_attach_failure(self):
+        events = EventBuffer()
+        def start(**kwargs):
+            events.emit_event("CHAPTER_EXPIRED", "warning", "session", "章节已过期", session_id="expired")
+            return False
+
+        backend = SimpleNamespace(_course_controller=None, _course_operation_lock=threading.RLock(),
+                                  reserve_course_start=lambda _: True, release_course_start=lambda _: None,
+                                  start_course_helper=start)
+        service = AgentService(backend, events)
+        task = service.start_course({"quizMode": "disabled", "rate": 1}, inline=True)
+        self.assertEqual(task["state"], "failed")
+        self.assertEqual(task["error"]["code"], "CHAPTER_EXPIRED")
+        self.assertFalse(task["error"]["retryable"])
+
     def test_revision_wait_and_terminal_state(self):
         manager = TaskManager()
         task = manager.create()

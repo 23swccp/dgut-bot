@@ -33,7 +33,7 @@ class AgentService:
         if task["state"] in TERMINAL:
             return
         code = event["code"]
-        if code == "SESSION_STARTED":
+        if code == "SESSION_STARTED" or (code == "CHAPTER_EXPIRED" and self._starting and not self._session_id):
             self._session_id = event["sessionId"]
         if not self._session_id or event["sessionId"] != self._session_id:
             return
@@ -45,6 +45,9 @@ class AgentService:
             changes["state"] = "running"
         elif code == "COURSE_COMPLETED":
             changes.update(state="completed", waiting=None, result={"completed": True})
+        elif code == "CHAPTER_EXPIRED":
+            self.quizzes.cancel_task(task_id)
+            changes.update(state="failed", waiting=None, error=AgentError(code, event["message"]).as_dict())
         elif code == "RECOVERY_FAILED":
             changes.update(state="failed", waiting=None, error=AgentError("COURSE_ATTACH_FAILED", "Course recovery failed; manual review is required.").as_dict())
         elif code == "SESSION_STOPPED":

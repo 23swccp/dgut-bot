@@ -474,6 +474,21 @@ def main() -> int:
                 print(f"{'通过' if passed else '失败'} | 非 Wi-Fi {kind} | 继续={result['continued']} 取消={result['cancelled']}")
                 backend.evaluate("window.__yxy_controller.cleanup()")
                 controller._running = False
+            backend.evaluate("""
+                const notice = document.createElement('div');
+                notice.className = 'notice-area';
+                notice.textContent = '当前章节已过期，可以继续浏览，但不保存记录。';
+                document.body.append(notice);
+            """)
+            backend.evaluate("window.__YXY_CONFIG__=" + course_config.to_js() + ";" + INJECT_JS)
+            status = backend.evaluate("window.__yxy_controller.get_status()")
+            passed = status['chapterExpired'] and not status['courseFinished']
+            passed = passed and backend.evaluate("window.__yxy_controller.get_navigation_target()") is None
+            backend.evaluate("document.querySelector('.notice-area').hidden = true")
+            passed = passed and not backend.evaluate("window.__yxy_controller.get_status().chapterExpired")
+            backend.evaluate("window.__yxy_controller.cleanup(); document.querySelector('.notice-area').remove()")
+            failures += not passed
+            print(f"{'通过' if passed else '失败'} | 章节过期与隐藏提示")
             dialog_cases = [
                 ('suspend', '计时学习已暂停', ['继续学习'], '继续学习', {}),
                 ('multiLearning', '请勿同时学习多个页面', ['返回课程章节', '继续学习'], '继续学习', {}),
@@ -486,6 +501,9 @@ def main() -> int:
                 ('videoFailed', '加载异常', ['我知道了'], '我知道了', {}),
                 ('createRecordFailed', '保存学习记录失败', ['确定', '重试'], '重试', {}),
                 ('goBackCreateRecordFailed', '保存学习记录失败', ['留在本页', '确定离开'], '留在本页', {}),
+                ('deferRecordRecovery', '提示 检测到您有未提交成功的学习记录，是否现在恢复？', ['确定', '取消'], '取消', {}),
+                ('deferRecordRecovery', '提示 是否删除未保存记录？', ['确定', '取消'], None, {}),
+                ('deferRecordRecovery', '提示 检测到您有未提交成功的学习记录，是否现在恢复？', ['确定', '取消'], None, {'disabled': True}),
                 ('userGuide', '首次使用说明：跳过所有提示', ['跳过所有提示'], '跳过所有提示', {}),
                 ('stopLearning', '本页面已停止学习', ['返回课程章节'], None, {}),
                 ('createRecordFailedTooMany', '保存学习记录失败', ['确定'], None, {}),

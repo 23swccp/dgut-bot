@@ -424,6 +424,7 @@ def backend_with_scanned_item():
     backend.course_scan._snapshot.update(groups=[{"courseId": "1", "courseName": "课", "items": [item]}], unfinishedCount=1)
     controller = Mock()
     controller._running = False
+    controller.expired_notice = ""
     controller.preferred_ws_url = None
     controller.preferred_page_id = ""
     backend._course_controller = controller
@@ -552,6 +553,32 @@ def test_stop_during_open_prevents_late_automatic_start():
         assert backend.course_scan_status()["openPhase"] == "idle"
         assert backend.course_scan_status()["selectedId"] == ""
         assert backend.course_scan_status()["openError"] == ""
+    finally:
+        temporary.cleanup()
+
+
+def test_previous_expiry_does_not_override_a_new_reservation_conflict():
+    temporary, backend, item, controller = backend_with_scanned_item()
+    try:
+        controller.expired_notice = "上一次任务已过期"
+        assert backend.reserve_course_start("other")
+        assert not backend.start_course_helper()
+        assert not controller.expired_notice
+    finally:
+        temporary.cleanup()
+
+
+def test_expired_chapter_is_not_reopened():
+    temporary, backend, item, controller = backend_with_scanned_item()
+    try:
+        controller.expired_notice = "当前章节已过期，可以继续浏览，但不保存记录。"
+        start = Mock(side_effect=[False, True])
+        with patch.object(backend, "_navigate_course_target", return_value="ws://selected") as navigate, \
+                patch("dgutbot.domain.yxy_backend.RETRY_DELAYS", (0,)):
+            assert not backend.auto_open_course(item["id"], start)
+        assert start.call_count == navigate.call_count == 1
+        assert backend.course_scan_status()["openPhase"] == "failed"
+        assert backend.course_scan_status()["openError"] == controller.expired_notice
     finally:
         temporary.cleanup()
 

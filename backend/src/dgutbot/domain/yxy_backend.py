@@ -1221,6 +1221,7 @@ class SignBackend:
 
     def start_course_helper(self, *, rate=None, quiz_mode=None, agent_provider=None, ai_provider=None, task_id=None, current_page=False, redo_quiz=False) -> bool:
         with self._course_operation_lock:
+            self.course_controller.expired_notice = ""
             with self._course_reservation_lock:
                 if self._course_reservation and self._course_reservation != task_id:
                     return False
@@ -1443,6 +1444,8 @@ class SignBackend:
                             return True
                         self.course_controller.preferred_ws_url = None
                         self.course_controller.preferred_page_id = ""
+                        if self.course_controller.expired_notice:
+                            raise ValueError(self.course_controller.expired_notice)
                         raise RuntimeError("课件已打开，但刷课控制器启动失败")
                 except (AuthRequiredError, ValueError, ScanCancelled):
                     raise

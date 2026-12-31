@@ -81,9 +81,15 @@ FIRST_PAGE_TARGET_JS = r"""
 
 # 页面脚本只负责观察、视频设置和同源文档滚动。所有导航点击均由 Python 侧的
 # ActionExecutor 通过 CDP Input 域执行，脚本本身不直接点击任何元素。
+EXPIRED_NOTICE = "当前章节已过期，可以继续浏览，但不保存记录。"
+CHAPTER_EXPIRED_JS = r"""Array.from(document.querySelectorAll('.notice-area')).some(el =>
+    el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
+    el.innerText.trim() === 'NOTICE_TEXT')""".replace("NOTICE_TEXT", EXPIRED_NOTICE)
+
 INJECT_JS = r"""
 (function(config) {
   /* COURSE_DIALOG_POLICY */
+  function chapterExpired() { return /* CHAPTER_EXPIRED */; }
   if (window.__yxy_controller && typeof window.__yxy_controller.cleanup === 'function') {
     window.__yxy_controller.cleanup();
   }
@@ -349,6 +355,7 @@ INJECT_JS = r"""
   }
 
   function getNavigationTarget() {
+    if (chapterExpired()) return null;
     // 作答与提交核对尚未交还控制权时，不消费一次性的 next-ready 通知。
     if (quizBusy()) return null;
     if (quizStartPending() && !quizSkipBeforeStart()) return null;
@@ -404,6 +411,7 @@ INJECT_JS = r"""
   }
 
   function syncVideoSequence(reason) {
+    if (chapterExpired()) return;
     const videos = videosOnPage();
     currentVideos = videos;
     for (const video of videos) hookVideo(video);
@@ -563,7 +571,7 @@ INJECT_JS = r"""
   }
 
   function scrollSameOriginDocument() {
-    if (!running || !C.document_scroll_enabled) return;
+    if (!running || !C.document_scroll_enabled || chapterExpired()) return;
     const pageVideos = videosOnPage();
     // 播放器可在 ended 事件前达到完成阈值；先等 video-ended 入队，
     // 避免 Python 还在视频阶段时丢掉只发送一次的 document-reading。
@@ -707,10 +715,12 @@ INJECT_JS = r"""
     const videos = videosOnPage();
     const dialog = forwardDialogTarget();
     const dialogState = courseDialogState();
+    const expired = chapterExpired();
     return {
       state: state,
       nextPageName: nextPageName(),
-      courseFinished: courseCompletionReady(),
+      chapterExpired: expired,
+      courseFinished: !expired && courseCompletionReady(),
       slideDocuments: slideDocuments(),
       dialogState: dialogState,
       networkDialogPending: Boolean(networkDialogElement()),
@@ -738,6 +748,10 @@ INJECT_JS = r"""
 
   function tick() {
     if (!running) return;
+    if (chapterExpired()) {
+      event('chapter-expired');
+      return;
+    }
     const state = pageState();
     const signature = pageSignature(state);
     const changed = Boolean(lastPageSignature && signature !== lastPageSignature);
@@ -882,7 +896,7 @@ INJECT_JS = r"""
   event('page-ready', {state: pageState()});
   log('课件控制器已启动，倍速 ' + videoSpeed + 'x');
 })(window.__YXY_CONFIG__);
-""".replace('/* COURSE_DIALOG_POLICY */', DIALOG_POLICY_JS)
+""".replace('/* COURSE_DIALOG_POLICY */', DIALOG_POLICY_JS).replace('/* CHAPTER_EXPIRED */', CHAPTER_EXPIRED_JS)
 
 
 @dataclass
@@ -1224,6 +1238,8 @@ class PagePlan:
     @classmethod
     def from_status(cls, status: dict[str, Any], machine: CourseStateMachine | None = None) -> "PagePlan":
         state = status.get("state") if isinstance(status.get("state"), dict) else {}
+        if status.get("chapterExpired"):
+            return cls((), "expired", False)
         if status.get("networkDialogPending"):
             return cls((PageTask("network", "pending", 1),), "network", False)
         if status.get("quizLoading"):
@@ -1591,6 +1607,7 @@ class CourseController:
         self._page_entered_key = ""
         self._video_started_key = ""
         self._content_detected_keys: set[str] = set()
+        self.expired_notice = ""
         self._course_completed_emitted = False
         self.state_machine = CourseStateMachine()
         self.action_executor = ActionExecutor(
@@ -1865,6 +1882,11 @@ class CourseController:
     def _handle_course_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
         event_page = str(event.get("page") or "")
+        if event_type == "chapter-expired":
+            status = self._read_page_status()
+            if status and status.get("chapterExpired"):
+                self._stop_expired(status.get("state") or {}, event.get("session"))
+            return
         if event_type in {"page-ready", "chapter-changed"}:
             state = event.get("state")
             if isinstance(state, dict) and state.get("page"):
@@ -2061,11 +2083,12 @@ class CourseController:
         return dict(value) if isinstance(value, dict) else None
 
     def _read_bootstrap_state(self) -> dict[str, Any] | None:
-        """注入前只读当前课程/页面名称，保证会话事件先于页面事件。"""
+        """注入前读取当前页和过期提示，避免在不保存记录的章节执行导航。"""
         value = self.eval_js(
             "(function(){try{var r=window.koLearnCourseViewModel;"
             "var o=function(v){return typeof v==='function'?v():v};"
             "var c=r&&o(r.course),p=r&&o(r.currentPage),rec=p&&o(p.record);return {"
+            f"chapterExpired:{CHAPTER_EXPIRED_JS},"
             "courseName:String(c&&o(c.name)||''),page:String(p&&o(p.id)||''),"
             "pageName:String(p&&o(p.name)||''),recordComplete:Boolean(rec&&o(rec.status))};}catch(e){return null;}})()",
             timeout=5.0,
@@ -2141,7 +2164,8 @@ class CourseController:
             "page": page_info,
             "pageCompleted": page_completed,
             "completionSource": completion_source,
-            "currentTask": task,
+            "currentTask": "章节已过期" if self.expired_notice else task,
+            "chapterExpired": bool(self.expired_notice or snapshot.get("chapterExpired")),
             "resourceError": ({**resource_error['error'], 'current': resource_error.get('current', 0),
                                'total': resource_error.get('total', 0)} if resource_error else None),
             "pagePlan": plan.as_dict(),
@@ -2180,6 +2204,17 @@ class CourseController:
 
     def _navigation_precondition_met(self, status: dict[str, Any]) -> bool:
         return self._page_plan(status).ready_for_navigation
+
+    def _stop_expired(self, state: dict[str, Any], token: str) -> None:
+        with self._lifecycle_lock:
+            if not self._running or token != self._session_token:
+                return
+            self.expired_notice = EXPIRED_NOTICE
+            self._last_status = {"state": state, "chapterExpired": True}
+            self._stall_active = False
+            self._stall_reason = ""
+            self._emit_event("CHAPTER_EXPIRED", "warning", "session", EXPIRED_NOTICE, state=state)
+            self.stop()
 
     def _emit_course_completed(self, state: dict[str, Any] | None) -> None:
         if self._course_completed_emitted:
@@ -3170,6 +3205,7 @@ class CourseController:
             self._page_entered_key = ""
             self._video_started_key = ""
             self._content_detected_keys.clear()
+            self.expired_notice = ""
             self._course_completed_emitted = False
             self._last_progress_wall_time = self._now_iso()
             self._reset_document_state()
@@ -3202,6 +3238,9 @@ class CourseController:
             self.state_machine.transition(CourseState.LOADING)
             bootstrap_state = self._read_bootstrap_state()
             preferred_page_id, self.preferred_page_id = self.preferred_page_id, ""
+            if bootstrap_state and bootstrap_state.get("chapterExpired"):
+                self._stop_expired(bootstrap_state, self._session_token)
+                return False
             if current_page:
                 start_state = bootstrap_state if (bootstrap_state or {}).get("page") else None
             elif preferred_page_id:
@@ -3307,7 +3346,7 @@ class CourseController:
                 self._emit_event(
                     "SESSION_STOPPED", "info", "session", f"刷课已停止，用时 {elapsed_text}",
                     state=(self._last_status or {}).get("state"),
-                    data={"reason": "user", "elapsedSeconds": elapsed_seconds, "elapsed": elapsed_text},
+                    data={"reason": "expired" if self.expired_notice else "user", "elapsedSeconds": elapsed_seconds, "elapsed": elapsed_text},
                 )
 
     def set_speed(self, rate: float) -> None:

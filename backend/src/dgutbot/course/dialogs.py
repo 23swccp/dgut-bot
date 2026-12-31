@@ -45,7 +45,10 @@ function courseDialogState(preferStay = false) {
     incompleteOralItem: ['blocked', '口语任务未完成', /未读完/, null]
   };
   let rule = Object.prototype.hasOwnProperty.call(rules, type) ? rules[type] : null;
-  if (dialog.matches('.user-guide')) {
+  if (dialog.matches('.jconfirm-box') && /^提示\s*检测到您有未提交成功的学习记录，是否现在恢复？\s*确定\s*取消$/.test(body)) {
+    type = 'deferRecordRecovery';
+    rule = ['stay', '暂不恢复旧学习记录，留在播放器', /是否现在恢复？/, /^取消$/];
+  } else if (dialog.matches('.user-guide')) {
     type = 'userGuide';
     rule = ['ack', '新手引导', /跳过所有提示/, /^跳过所有提示$/];
   } else if (dialog.querySelector('.stat-page') && /本章成绩|本节成绩|完成本章|完成本节/.test(body)) {

@@ -870,6 +870,40 @@ class CourseControllerLifecycleTests(unittest.TestCase):
             self.assertFalse(controller.start(CourseConfig(document_scroll_enabled=False)))
         inject.assert_called_once()
 
+    def test_expiry_precedes_navigation_and_script_injection(self):
+        events = []
+        controller = CourseController(lambda *_: None, lambda *args, **kw: events.append((args[0], kw)))
+        with (
+            patch.object(controller, "find_course_tab", return_value="ws://course"),
+            patch.object(controller, "attach", side_effect=lambda: setattr(controller, "_running", True) or True),
+            patch.object(controller, "_read_course_identity", return_value="course"),
+            patch.object(controller, "_read_bootstrap_state", return_value={"page": "1", "chapterExpired": True}),
+            patch.object(controller, "_return_to_course_start") as navigate,
+            patch.object(controller, "inject_main_script") as inject,
+        ):
+            self.assertFalse(controller.start(CourseConfig()))
+        navigate.assert_not_called()
+        inject.assert_not_called()
+        self.assertEqual([name for name, _ in events], ["CHAPTER_EXPIRED", "SESSION_STOPPED"])
+        self.assertEqual(events[-1][1]["data"]["reason"], "expired")
+        self.assertTrue(controller.status_snapshot()["chapterExpired"])
+        self.assertFalse(controller.status_snapshot()["running"])
+
+    def test_late_expiry_rechecks_current_page_and_session(self):
+        controller = CourseController(lambda *_: None)
+        controller._running = True
+        controller._session_token = "new"
+        expired = {"state": {"page": "2", "recordComplete": True}, "chapterExpired": True}
+        self.assertFalse(controller._navigation_precondition_met(expired))
+        event = {"type": "chapter-expired", "session": "new"}
+        with patch.object(controller, "_read_page_status", side_effect=[{}, expired, expired]):
+            controller._handle_course_event(event)
+            controller._handle_course_event(dict(event, session="old"))
+            self.assertTrue(controller._running)
+            controller._handle_course_event(event)
+        self.assertFalse(controller._running)
+        self.assertFalse(controller.status_snapshot()["completed"])
+
     def test_start_current_page_does_not_return_to_course_start(self):
         controller = CourseController(lambda _text, _kind: None)
         with (
