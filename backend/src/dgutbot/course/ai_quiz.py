@@ -131,6 +131,7 @@ class UlearningAiAnswerProvider:
         self.bridge = bridge
         self.emit = emit
         self.model_id = int(model_id)
+        self.preview_answers: Callable[[list], None] | None = None
 
     @staticmethod
     def _enabled(question: dict[str, Any], config: Any) -> bool:
@@ -298,6 +299,8 @@ class UlearningAiAnswerProvider:
             return latest
 
         guard()
+        if self.preview_answers:
+            self.preview_answers([answers[q["id"]] for q in eligible])
         self.emit("[刷课] 正在填写 AI 答案，填写核对通过后提交。", "info")
         result = QuizExecutor(handler).execute(answers, guard, before_submit)
         return {"state": "completed", "result": result}

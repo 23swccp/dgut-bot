@@ -30,7 +30,8 @@ COMMANDS = {
 }
 
 HELP = """dgutctl 命令行
-  serve                         守护独立服务，Ctrl+C 或 Ctrl+Alt+Shift+Q 退出
+  serve                         Windows 弹出运行终端，关窗或 Ctrl+C 退出
+  serve --foreground            在当前终端运行
   quit                          退出独立服务并清除续跑断点
   login / load / status         打开登录页 / 读取登录和课程 / 查看登录状态
   courses                       刷新课程

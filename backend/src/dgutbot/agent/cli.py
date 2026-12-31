@@ -259,7 +259,10 @@ def run(argv: list[str] | None = None) -> int:
         if args == ["--help", "--json"]:
             _write_json({"commands": list(COMMANDS), "help": HELP})
             return 0
-        if args == ["serve"]:
+        if args == ["serve"] and sys.platform == "win32":
+            from dgutbot.agent.console import open_window
+            return open_window()
+        if args in (["serve"], ["serve", "--foreground"]):
             from dgutbot.agent.supervisor import supervise
             return supervise()
         if args in (["logs"], ["logs", "-f"], ["logs", "--follow"]):

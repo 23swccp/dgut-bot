@@ -77,16 +77,16 @@ def test_internal_restart_keeps_pending_until_explicit_stop(guard):
     assert not guard.path.exists()
 
 
-def test_hotkey_during_startup_discards_checkpoint(guard, monkeypatch):
+def test_window_close_during_startup_discards_checkpoint(guard, monkeypatch):
     from contextlib import contextmanager
     from dgutbot.agent import supervisor
 
     @contextmanager
-    def quit_early(request):
+    def quit_early(request, stop):
         request.set()
         yield True
 
-    monkeypatch.setattr(supervisor, "exit_hotkey", quit_early)
+    monkeypatch.setattr(supervisor, "console_exit", quit_early)
     monkeypatch.setattr(supervisor, "checkpoint_path", lambda: guard.path)
     assert supervisor._supervise("unused") == 0
     assert not guard.path.exists()

@@ -196,7 +196,10 @@ def provider_setup(values):
 
 def test_provider_generates_then_applies_and_submits_once():
     page, bridge, logs, provider, controller = provider_setup([valid_for])
+    previews = []
+    provider.preview_answers = previews.append
     result = provider.answer(page.handler(), controller, CourseConfig(quiz_mode="ai"))
+    assert previews == [[["A"], True, ["answer"]]]
     assert result["state"] == "completed"
     assert result["result"] == {"completedCount": 3, "submitAttempts": 1}
     assert page.actions.count(("click", 90.0)) == 1

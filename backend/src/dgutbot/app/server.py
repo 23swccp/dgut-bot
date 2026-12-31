@@ -242,6 +242,9 @@ class LocalApiHandler(BaseHTTPRequestHandler):
         )
         self._send_json(status, payload, allow_cors=False)
 
+    def _trace_request(self, tool: str, payload: dict) -> None:
+        pass
+
     def _handle_agent_call(self) -> None:
         request_id_value = self._agent_request_id()
         tool: str | None = None
@@ -280,6 +283,7 @@ class LocalApiHandler(BaseHTTPRequestHandler):
             payload = request.get("input", {})
             if not isinstance(payload, dict):
                 raise AgentError("TOOL_INPUT_INVALID", "Tool input must be a JSON object.")
+            self._trace_request(tool, payload)
             if self.path == "/api/cli":
                 from dgutbot.app.terminal import dispatch
                 result = dispatch(tool, payload)

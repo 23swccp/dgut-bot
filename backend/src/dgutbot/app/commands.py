@@ -14,6 +14,7 @@ from websocket import WebSocketException
 from dgutbot.agent.protocol import AgentError
 from dgutbot.agent.tools import build_registry
 from dgutbot.agent.service import AgentService
+from dgutbot.app import console_feed
 from dgutbot.app.paths import data_root
 from dgutbot.app.campus_startup import configure_campus_login_startup
 from dgutbot.app.homework_input import HomeworkInput
@@ -544,6 +545,8 @@ def _dispatch(command: str, payload: dict[str, Any], *, quiz_mode=None, resume=N
             provider = UlearningAiAnswerProvider(
                 AI_BRIDGE, backend.course_controller.emit, backend.config.course_ai_model_id,
             )
+            if console_feed.feed:
+                provider.preview_answers = console_feed.feed.answers
             started = backend.start_course_helper(quiz_mode="ai", ai_provider=provider, **start_options)
             return {"ok": started, "quizAutoAnswerArmed": True}
         return {"ok": backend.start_course_helper(**start_options)}

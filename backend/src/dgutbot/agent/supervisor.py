@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 
-from dgutbot.agent.hotkey import exit_hotkey
+from dgutbot.agent.console import console_exit
 from dgutbot.app.paths import checkpoint_path
 
 
@@ -53,9 +53,8 @@ def _supervise(worker_mutex: str) -> int:
     pulse = ctx.RawValue("d", 0)
     delay = 5
     previous = signal.signal(signal.SIGINT, lambda *_: quit_requested.set())
-    with exit_hotkey(quit_requested) as registered:
-        shortcut = "Ctrl+Alt+Shift+Q 全局退出" if registered else "全局快捷键不可用"
-        print(f"{shortcut}，也可按 Ctrl+C 或使用 dgutctl quit。", file=sys.stderr, flush=True)
+    with console_exit(quit_requested, stop):
+        print("莞工小皮卡 CLI  |  关闭此窗口或按 Ctrl+C 停止并退出", file=sys.stderr, flush=True)
         try:
             while not stop.is_set() and not quit_requested.is_set():
                 ready.value = False

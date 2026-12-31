@@ -32,9 +32,14 @@ class CourseGuard:
             self._write(data)
 
     def _write(self, data: dict) -> None:
+        if self.stop.is_set():
+            raise RuntimeError("CLI 正在退出，已停止保存断点")
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         tmp.replace(self.path)
+        if self.stop.is_set():
+            self.clear()
+            return
         self.record = data
 
     def track(self, item_id: str, mode: str | None) -> None:
@@ -169,7 +174,7 @@ class CourseGuard:
         if not status["connected"] or not status["readOk"]:
             if self.offline_since is None:
                 self.offline_since = now
-                emit("课件连接中断，45 秒后尝试重开。按 Ctrl+Alt+Shift+Q 退出 CLI。", "warn", module="course")
+                emit("课件连接中断，45 秒后尝试重开。关闭运行终端或按 Ctrl+C 退出 CLI。", "warn", module="course")
             return "课件连接持续中断" if now - self.offline_since >= 45 else ""
         self.offline_since = None
         page = status["page"]["id"]

@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from dgutbot.app.paths import data_root, frontend_dist, is_frozen, resource_root
+from dgutbot.app import console_feed
 from dgutbot.app.browser_dialog import choose_browser_file
 from dgutbot.app.browser_paths import BROWSER_NAMES, resolve_browser_path
 from dgutbot.app.browser_lifetime import BrowserLifetime, FRONTEND_DISPLAY_PATH
@@ -290,6 +291,15 @@ def collect_frontend_output(process: subprocess.Popen) -> None:
 
 
 class TerminalHandler(LocalApiHandler):
+    def _trace_request(self, tool: str, payload: dict) -> None:
+        if console_feed.feed:
+            console_feed.feed.request(tool, payload, self.path == "/api/agent/call")
+
+    def _send_json(self, status, payload, *, allow_cors=True):
+        if console_feed.feed and "tool" in payload:
+            console_feed.feed.response(payload)
+        super()._send_json(status, payload, allow_cors=allow_cors)
+
     def do_GET(self):
         if self.path in {"/api/health", "/api/agent/capabilities"}:
             return super().do_GET()
@@ -339,6 +349,8 @@ def _run_background_service(web_port: int, use_static: bool = False, api_port: i
         if supervision:
             from dgutbot.app.course_guard import install
             stop, pulse, ready = supervision
+            console_feed.feed = console_feed.ConsoleFeed(console)
+            EVENT_BUFFER.subscribe(console_feed.feed.event)
             terminal.guard = install(stop)
         publish_runtime(runtime)
         threading.Thread(target=server.serve_forever, name="local-api", daemon=True).start()
