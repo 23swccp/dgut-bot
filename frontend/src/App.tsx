@@ -9,6 +9,7 @@ import { AboutGuide } from "./AboutGuide";
 import { SignUnavailablePage } from "./SignUnavailablePage";
 import { HomeworkInputPanel } from "./HomeworkInputPanel";
 import { LogPanel } from "./LogPanel";
+import { createLogFeed } from "./logFeed";
 import { SettingsPanel } from "./SettingsPanel";
 import { SettingsAutosave, type AppConfig } from "./settingsAutosave";
 import { CoursewareExportPanel } from "./CoursewareExportPanel";
@@ -81,7 +82,12 @@ function App() {
   const updateDialog = useUpdateDialog(updateStatus);
   const signLogRef = useRef<HTMLDivElement>(null);
   const commandRef = useRef<HTMLInputElement>(null);
-  const signEventCursorRef = useRef(0);
+  const [logFeed] = useState(() => createLogFeed(
+    afterSeq => call("get_events", { afterSeq }),
+    events => setSignEvents(items => events.reduce((current, event) => addSignEvent(current, {
+      id: `backend-${event.seq}`, time: event.time, message: event.message, level: event.level,
+    }), items)),
+  ));
   const coursePickerRef = useRef<HTMLDivElement>(null);
   const append = (line: string, level: CourseEvent["level"] = "info") => setSignEvents(items => addSignEvent(items, {
     id: `local-${Date.now()}-${Math.random()}`,
@@ -183,25 +189,10 @@ function App() {
     return () => { disposed = true; window.clearInterval(timer); };
   }, [phase]);
   useEffect(() => {
-    let disposed = false;
-    const pullEvents = async () => {
-      try { const result = await call("get_events", { afterSeq: signEventCursorRef.current }); if (!disposed) {
-        const events = result.events || [];
-        const general = events.filter(event => event.category === "general");
-        general.forEach(event => setSignEvents(items => addSignEvent(items, {
-          id: `backend-${event.seq}`,
-          time: event.time,
-          message: event.message,
-          level: event.level,
-        })));
-        signEventCursorRef.current = Math.max(signEventCursorRef.current, result.latestSeq || 0);
-      } }
-      catch { /* 本地服务启动和关闭阶段安静忽略。 */ }
-    };
-    void pullEvents();
-    const timer = window.setInterval(() => void pullEvents(), 750);
-    return () => { disposed = true; window.clearInterval(timer); };
-  }, []);
+    void logFeed.pull();
+    const timer = window.setInterval(logFeed.pull, 750);
+    return () => window.clearInterval(timer);
+  }, [logFeed]);
   useEffect(() => {
     let disposed = false;
     const pullSignStatus = async () => {
@@ -492,7 +483,7 @@ function App() {
       </section>}
       {page !== "terminal" && page !== "learning" && <div className={`settings-body ${page === "about" ? "about-settings-body" : ""}`}>
       {page === "homework" && <HomeworkInputPanel />}
-      {page === "logs" && <LogPanel call={call} />}
+      {page === "logs" && <LogPanel call={call} feed={logFeed} />}
       {page === "settings" && <SettingsPanel config={config} call={call} writer={settingsWriter} onSaved={loadConfig} monitoring={signStatus.running || Boolean(signStatus.recoveryPending)}>
         <UpdateSettings status={updateStatus} version={appInfo?.version || ""} onCheck={() => { updateDialog.show(); void checkUpdate(); }} onOpen={updateDialog.show}/>
       </SettingsPanel>}
